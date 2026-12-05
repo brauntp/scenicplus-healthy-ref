@@ -29,16 +29,38 @@
 #   cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_build2 && \
 #   sbatch /home/groups/MaxsonLab/braun/analysis/scenicplus-healthy-ref-build2/slurm/b2_genome_annotation_check.sbatch
 # =============================================================================
+# MODES (decision B10, 2026-12-05): ARC compute nodes have no outbound HTTPS (first G3, job 11613868: G3 ERROR).
+#   fetch     (default) steps 1-4 as above, in this job -- only on a node that can reach UCSC.
+#   prebuilt  steps 2-3 were run on a LOGIN node by slurm/b2_g3_fetch_login.sh into
+#             RUN_DIR/01_genome_annotation_check_fresh/; this job requires its FETCH_DONE marker, re-verifies
+#             the sha256 of both fresh files, makes NO network call, and runs step 4 unchanged.
+#   sbatch .../slurm/b2_genome_annotation_check.sbatch prebuilt
 set -uo pipefail
+MODE="${1:-fetch}"
+case "$MODE" in fetch|prebuilt) ;; *) echo "usage: sbatch b2_genome_annotation_check.sbatch [fetch|prebuilt]" >&2; exit 2 ;; esac
 B2_CODE="${B2_CODE:-/home/groups/MaxsonLab/braun/analysis/scenicplus-healthy-ref-build2}"
 source "$B2_CODE/slurm/build2_lib.sh" || exit 1
-b2_init genome_annotation_check
+b2_init "genome_annotation_check-$MODE"
 
 b2_sha256_check "$GENOME_ANNOTATION_TSV" "$GENOME_ANNOTATION_SHA256"
 b2_sha256_check "$CHROMSIZES_TSV"        "$CHROMSIZES_SHA256"
 
 OUT="$RUN_DIR/$D_ANNOT"
+if [[ "$MODE" == prebuilt ]]; then
+    PRE="$RUN_DIR/${D_ANNOT}_fresh"
+    b2_require_gate "$PRE/FETCH_DONE" "G3 FETCH DONE"
+    for f in genome_annotation.tsv chromsizes.tsv; do
+        want="$(awk -v f="$f" '$2==f {print $1}' "$PRE/FETCH_DONE")"
+        b2_sha256_check "$PRE/fresh/$f" "$want"      # the fetched files are exactly what the login step recorded
+    done
+    FRESH="$PRE/fresh"; PROBE_JSON="$PRE/ucsc_probe.json"
+    FETCH_NOTE="fresh build made on a login node by b2_g3_fetch_login.sh ($(grep -E '^(host|date):' "$PRE/FETCH_DONE" | tr '\n' ' '))"
+else
+    FRESH="$OUT/fresh"; PROBE_JSON="$OUT/ucsc_probe.json"
+    FETCH_NOTE="fresh build made in this job"
+fi
 b2_fresh_dir "$OUT"
+[[ "$MODE" == prebuilt ]] && cp -p "$PRE/FETCH_DONE" "$OUT/FETCH_DONE.from_login_node"
 b2_activate "$SCPLUS_ENV"
 b2_env_record "$OUT"
 cd "$OUT" || b2_die "cannot cd $OUT"
@@ -53,32 +75,20 @@ g3_error() {  # <reason...>
     cat "$RESULT"; finish_sums; b2_finish 2
 }
 
-# --- 2. network probe (also records the knownGene track timestamp UCSC reports) --------
-python - "$OUT/ucsc_probe.json" <<'PYEOF' 2>&1 | tee "$OUT/ucsc_probe.log"
-import json, sys, time, urllib.request
-url = "https://api.genome.ucsc.edu/getData/track?genome=hg38;track=knownGene;chrom=chrM"
-t0 = time.time()
-try:
-    with urllib.request.urlopen(url, timeout=60) as fh:
-        d = json.loads(fh.read().decode())
-except Exception as e:                                    # noqa: BLE001
-    print(f"PROBE FAILED: {type(e).__name__}: {e}")
-    sys.exit(1)
-meta = {k: v for k, v in d.items() if not isinstance(v, (list, dict))}
-rec = {"url": url, "seconds": round(time.time() - t0, 2), "response_metadata": meta}
-json.dump(rec, open(sys.argv[1], "w"), indent=2)
-print(json.dumps(rec, indent=2))
-PYEOF
-(( ${PIPESTATUS[0]} == 0 )) || g3_error "no usable HTTPS response from api.genome.ucsc.edu on $(hostname) (ucsc_probe.log). Nothing was built; build_genome_annotation.py needs outbound HTTPS. Ted chooses where to run the fresh build."
+if [[ "$MODE" == fetch ]]; then
+    # --- 2. network probe (also records the knownGene track timestamp UCSC reports) --------
+    python "$B2_CODE/03_pipeline/ucsc_probe.py" "$PROBE_JSON" 2>&1 | tee "$OUT/ucsc_probe.log"
+    (( ${PIPESTATUS[0]} == 0 )) || g3_error "no usable HTTPS response from api.genome.ucsc.edu on $(hostname) (ucsc_probe.log). Nothing was built; build_genome_annotation.py needs outbound HTTPS. Ted chooses where to run the fresh build."
 
-# --- 3. fresh build ----------------------------------------------------------------------
-python "$B2_CODE/03_pipeline/build_genome_annotation.py" \
-    --out-dir "$OUT/fresh" --genome hg38 --track knownGene 2>&1 | tee "$OUT/build_genome_annotation.log"
-(( ${PIPESTATUS[0]} == 0 )) || g3_error "build_genome_annotation.py failed (build_genome_annotation.log)"
+    # --- 3. fresh build ----------------------------------------------------------------------
+    python "$B2_CODE/03_pipeline/build_genome_annotation.py" \
+        --out-dir "$FRESH" --genome hg38 --track knownGene 2>&1 | tee "$OUT/build_genome_annotation.log"
+    (( ${PIPESTATUS[0]} == 0 )) || g3_error "build_genome_annotation.py failed (build_genome_annotation.log)"
+fi
 
 # --- 4. compare ----------------------------------------------------------------------------
-python - "$GENOME_ANNOTATION_TSV" "$OUT/fresh/genome_annotation.tsv" \
-         "$CHROMSIZES_TSV" "$OUT/fresh/chromsizes.tsv" "$OUT" <<'PYEOF' 2>&1 | tee "$OUT/compare.log"
+python - "$GENOME_ANNOTATION_TSV" "$FRESH/genome_annotation.tsv" \
+         "$CHROMSIZES_TSV" "$FRESH/chromsizes.tsv" "$OUT" <<'PYEOF' 2>&1 | tee "$OUT/compare.log"
 import collections, hashlib, os, sys
 a_old, a_new, c_old, c_new, out = sys.argv[1:6]
 def sha(p):
@@ -135,13 +145,13 @@ print("\n".join(rep))
 sys.exit(0 if identical else 3)
 PYEOF
 rc_cmp=${PIPESTATUS[0]}
-probe_meta="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["response_metadata"])' "$OUT/ucsc_probe.json" 2>/dev/null || echo '?')"
+probe_meta="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["response_metadata"])' "$PROBE_JSON" 2>/dev/null || echo '?')"
 case "$rc_cmp" in
     0) { echo "G3 PASS"; echo "fresh build identical to both pinned build-1 files (genome_annotation.tsv, chromsizes.tsv)"; } > "$RESULT" ;;
     3) { echo "G3 DIFFER"; echo "fresh build differs from pinned build-1 file(s): see ANNOT_CHECK_REPORT.txt and diff_*.tsv. Ted chooses build-1 file vs fresh (S7)."; } > "$RESULT" ;;
     *) g3_error "comparison step failed (compare.log, exit $rc_cmp)" ;;
 esac
-{ echo "UCSC knownGene response metadata: $probe_meta"; echo "node: $(hostname)  job: ${SLURM_JOB_ID:-nojob}"; } >> "$RESULT"
+{ echo "UCSC knownGene response metadata: $probe_meta"; echo "$FETCH_NOTE"; echo "node: $(hostname)  job: ${SLURM_JOB_ID:-nojob}  mode: $MODE"; } >> "$RESULT"
 cat "$RESULT"
 finish_sums
 [[ "$rc_cmp" == 0 ]] && b2_finish 0 || b2_finish 3

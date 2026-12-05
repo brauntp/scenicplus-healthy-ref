@@ -26,7 +26,7 @@ they live in the analysis session folder, not in this repo). This file is the op
 | 2c | `b2_characterize_dropped.sbatch` (after Ted rsyncs the local audit to 01_db_audit_local/) | 01_db_characterize/ | |
 | 2d | local: `04_db/db_decision_rule.py` | G2 decision | **G2**: KEEP / BACK-TO-TED (S5 rule) |
 | 2e | commit `CTX_RANKINGS_SHA256` into build2.env (reviewed push) | | SCENIC+ config stage refuses while empty (B5) |
-| 3 | `b2_genome_annotation_check.sbatch` | 01_genome_annotation_check/ | **G3**: `G3 PASS` / DIFFER / ERROR -> Ted |
+| 3 | `bash b2_g3_fetch_login.sh` on a LOGIN node (compute nodes have no HTTPS to UCSC, B10), then `b2_genome_annotation_check.sbatch prebuilt` | 01_genome_annotation_check_fresh/, 01_genome_annotation_check/ | **G3**: `G3 PASS` / DIFFER / ERROR -> Ted |
 | 4 | `topics_pilot.sbatch` (parallel with 2-3) | 04_topics/pilot/ | s/iteration, heap, RSS -> Ted sets the array resources |
 | 5 | `pairing.sbatch dry-run` | 02_pairing_dryrun/ | **G4**: exactly 23 groups / 24,108 metacells (exit 3 otherwise) |
 | 6 | `pairing.sbatch run` | 02_pairing/ (ACC_GEX.h5mu, diagnostics + Granja flags, membership, donor composition) | S4 self-check exact; validate_h5mu |

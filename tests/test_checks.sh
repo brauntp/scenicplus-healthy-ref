@@ -93,11 +93,11 @@ ENV_ADD=(PAIRING_PINS_MIN_DISTS=7 D_DB_LOCAL=01_db_audit_local D_DBCHAR=01_db_ch
 # ---------------------------------------------------------------- static ------------------
 hdr "static checks"
 for f in slurm/b2_env_check.sbatch slurm/b2_db_regions.sbatch slurm/b2_characterize_dropped.sbatch \
-         slurm/b2_genome_annotation_check.sbatch slurm/build2_lib.sh tests/test_checks.sh; do
+         slurm/b2_genome_annotation_check.sbatch slurm/b2_g3_fetch_login.sh slurm/build2_lib.sh tests/test_checks.sh; do
     chk "bash -n $f" bash -n "$RUN/repo/$f"
 done
 PYFILES=(03_pipeline/_check_pins.py 04_db/characterize_dropped.py 04_db/db_decision_rule.py
-         04_db/fetch_db_regions.py tests/make_check_fixtures.py tests/check_static.py 03_pipeline/pin_exceptions.py)
+         04_db/fetch_db_regions.py tests/make_check_fixtures.py tests/check_static.py 03_pipeline/pin_exceptions.py 03_pipeline/ucsc_probe.py)
 # py_compile writes a .pyc next to the source regardless of PYTHONDONTWRITEBYTECODE (run02
 # finding) -> compile to a cfile under $RUN/pyc so the repo snapshot stays exact
 pyc() { "$PY_PAIR" -c 'import py_compile,sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$1" "$RUN/pyc/$(basename "$1")c"; }
@@ -380,6 +380,38 @@ done
 mkenv g3_badpin "${G3ENV[@]}" CHROMSIZES_SHA256="$(printf 'a%.0s' {1..64})"
 ( export UCSC_FIXTURE_MODE=pass UCSC_FIXTURE_DIR="$D/ucsc"; runjob g3_badpin b2_genome_annotation_check.sbatch ); rc=$?
 chk "G3 wrong pin: stop before any output (exit $rc)" bash -c "[[ $rc -ne 0 && ! -e '$RUN/runs/g3_badpin/01_genome_annotation_check' ]]"
+
+hdr "G3 login-node fetch + batch compare (decision B10)"
+g3pre() {  # g3pre <scenario> <fixture network mode for the BATCH step>  -> runs '... prebuilt'
+    ( export UCSC_FIXTURE_MODE="$2" UCSC_FIXTURE_DIR="$D/ucsc"
+      cd "$RUN/runs/$1" && B2_CODE="$RUN/repo" B2_ENV="$RUN/envs/$1.env" \
+        bash "$RUN/repo/slurm/b2_genome_annotation_check.sbatch" prebuilt > jobs/g3_prebuilt.out 2> jobs/g3_prebuilt.err )
+}
+for sc in pre_ok pre_differ pre_missing pre_tamper; do mkenv "g3_$sc" "${G3ENV[@]}"; done
+# pass: login fetch WITH network, batch compare with the network OFF (proves the batch step makes no call)
+( export UCSC_FIXTURE_MODE=pass UCSC_FIXTURE_DIR="$D/ucsc"; runjob g3_pre_ok b2_g3_fetch_login.sh ); rc=$?
+F="$RUN/runs/g3_pre_ok/01_genome_annotation_check_fresh"
+chk "B10 login fetch: exit 0 (got $rc), FETCH_DONE first line + 2 sha lines" bash -c "[[ $rc -eq 0 && '$(first_line "$F/FETCH_DONE")' == 'G3 FETCH DONE' && \$(grep -cE '^[0-9a-f]{64}  (genome_annotation|chromsizes)\.tsv$' '$F/FETCH_DONE') -eq 2 ]]"
+g3pre g3_pre_ok nonet; rc=$?
+R="$RUN/runs/g3_pre_ok/01_genome_annotation_check"
+chk "B10 prebuilt compare, network off: exit 0 (got $rc), 'G3 PASS', mode prebuilt, no probe in batch" \
+    bash -c "[[ $rc -eq 0 && '$(first_line "$R/G3_RESULT.txt")' == 'G3 PASS' ]] && grep -q 'mode: prebuilt' '$R/G3_RESULT.txt' && grep -q 'login node' '$R/G3_RESULT.txt' && [[ ! -e '$R/ucsc_probe.log' && ! -e '$R/fresh' && -s '$R/FETCH_DONE.from_login_node' ]]"
+# differ: fetch from a changed UCSC answer -> batch compare reports DIFFER
+( export UCSC_FIXTURE_MODE=differ UCSC_FIXTURE_DIR="$D/ucsc"; runjob g3_pre_differ b2_g3_fetch_login.sh )
+g3pre g3_pre_differ nonet; rc=$?
+chk "B10 prebuilt differ: exit 3 (got $rc), 'G3 DIFFER'" bash -c "[[ $rc -eq 3 && '$(first_line "$RUN/runs/g3_pre_differ/01_genome_annotation_check/G3_RESULT.txt")' == 'G3 DIFFER' ]]"
+# missing: no login fetch -> refuse before any output
+g3pre g3_pre_missing nonet; rc=$?
+chk "B10 prebuilt without a fetch: refuses, no output (exit $rc)" bash -c "[[ $rc -ne 0 && ! -e '$RUN/runs/g3_pre_missing/01_genome_annotation_check' ]] && grep -q 'gate marker missing' '$RUN/runs/g3_pre_missing/jobs/g3_prebuilt.err'"
+# tamper: a fetched file changed after FETCH_DONE -> sha mismatch, refuse before any output
+( export UCSC_FIXTURE_MODE=pass UCSC_FIXTURE_DIR="$D/ucsc"; runjob g3_pre_tamper b2_g3_fetch_login.sh )
+printf 'chrZ\t0\t1\n' >> "$RUN/runs/g3_pre_tamper/01_genome_annotation_check_fresh/fresh/chromsizes.tsv"
+g3pre g3_pre_tamper nonet; rc=$?
+chk "B10 prebuilt after tampering: sha mismatch, no output (exit $rc)" bash -c "[[ $rc -ne 0 && ! -e '$RUN/runs/g3_pre_tamper/01_genome_annotation_check' ]] && grep -q 'sha256 MISMATCH' '$RUN/runs/g3_pre_tamper/jobs/g3_prebuilt.err'"
+# login fetch without network -> G3 FETCH FAILED, no FETCH_DONE
+mkenv g3_pre_nonet "${G3ENV[@]}"
+( export UCSC_FIXTURE_MODE=nonet UCSC_FIXTURE_DIR="$D/ucsc"; runjob g3_pre_nonet b2_g3_fetch_login.sh ); rc=$?
+chk "B10 login fetch without network: exit 2 (got $rc), FETCH FAILED, no FETCH_DONE" bash -c "[[ $rc -eq 2 && '$(first_line "$RUN/runs/g3_pre_nonet/01_genome_annotation_check_fresh/FETCH_RESULT.txt")' == 'G3 FETCH FAILED' && ! -e '$RUN/runs/g3_pre_nonet/01_genome_annotation_check_fresh/FETCH_DONE' ]]"
 
 # ---------------------------------------------------------------- repo untouched ---------
 hdr "no job wrote into the code tree"
