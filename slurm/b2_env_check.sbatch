@@ -200,7 +200,15 @@ PYEOF
         python "$B2_CODE/03_pipeline/_check_pins.py" "$D/pins_pairing.txt" \
             --min-dists "$PAIRING_PINS_MIN_DISTS" > "$D/check_pins.log" 2>&1
         rc=$?
-        rec "$E" pins "$(rc_status $rc)" "_check_pins.py --min-dists $PAIRING_PINS_MIN_DISTS exit $rc: $(grep -cF '==' "$D/pins_pairing.txt") pins; $(tail -1 "$D/check_pins.log" | sed 's/^ *//')"
+        # B9 (Ted 2026-12-05): exact name:spec:installed drift triplets approved in build2.env are recorded as
+        # EXCEPTION (not PASS); any other drift, or a MISSING pin, stays FAIL.
+        # shellcheck disable=SC2086
+        if (( rc == 3 )) && [[ -n "${PAIRING_PIN_EXCEPTIONS:-}" ]] && \
+           exc="$(python "$B2_CODE/03_pipeline/pin_exceptions.py" "$D/check_pins.log" $PAIRING_PIN_EXCEPTIONS 2>&1)"; then
+            rec "$E" pins EXCEPTION "approved drift (B9): $exc; _check_pins.py --min-dists $PAIRING_PINS_MIN_DISTS exit 3, no other drift"
+        else
+            rec "$E" pins "$(rc_status $rc)" "_check_pins.py --min-dists $PAIRING_PINS_MIN_DISTS exit $rc: $(grep -cF '==' "$D/pins_pairing.txt") pins; $(tail -1 "$D/check_pins.log" | sed 's/^ *//')${exc:+ [exceptions: $exc]}"
+        fi
     fi
     conda_pins_info "$E" "$yml" "$D/conda_list_explicit.txt"
 
@@ -236,7 +244,9 @@ npass="$(awk -F'\t' 'NR>1 && $3=="PASS"' "$SUMMARY" | wc -l | tr -d ' ')"
     echo "pairing env    : $PAIRING_ENV"
     echo "code           : $B2_CODE ($B2_BRANCH @ $B2_COMMIT)"
     echo "job            : ${SLURM_JOB_ID:-nojob} on $(hostname)  $(date -Is 2>/dev/null || date)"
-    awk -F'\t' 'NR>1 && ($3=="FAIL" || $3=="NOTE")' "$SUMMARY" | sed 's/^/  /'
+    nexc="$(awk -F'\t' 'NR>1 && $3=="EXCEPTION"' "$SUMMARY" | wc -l | tr -d ' ')"
+    echo "approved exceptions (B9): $nexc"
+    awk -F'\t' 'NR>1 && ($3=="FAIL" || $3=="NOTE" || $3=="EXCEPTION")' "$SUMMARY" | sed 's/^/  /'
 } > "$OUT/G1_RESULT.txt"
 echo "-------------------------------------------------------------"
 cat "$OUT/G1_RESULT.txt"

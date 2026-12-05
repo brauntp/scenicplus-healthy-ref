@@ -97,7 +97,7 @@ for f in slurm/b2_env_check.sbatch slurm/b2_db_regions.sbatch slurm/b2_character
     chk "bash -n $f" bash -n "$RUN/repo/$f"
 done
 PYFILES=(03_pipeline/_check_pins.py 04_db/characterize_dropped.py 04_db/db_decision_rule.py
-         04_db/fetch_db_regions.py tests/make_check_fixtures.py tests/check_static.py)
+         04_db/fetch_db_regions.py tests/make_check_fixtures.py tests/check_static.py 03_pipeline/pin_exceptions.py)
 # py_compile writes a .pyc next to the source regardless of PYTHONDONTWRITEBYTECODE (run02
 # finding) -> compile to a cfile under $RUN/pyc so the repo snapshot stays exact
 pyc() { "$PY_PAIR" -c 'import py_compile,sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$1" "$RUN/pyc/$(basename "$1")c"; }
@@ -149,6 +149,43 @@ echo "--- G1 multi FAIL rows: $F"
 chk "G1 fail-multi: non-zero exit + 'G1 FAIL'" bash -c "[[ $rc -ne 0 && '$(first_line "$R/G1_RESULT.txt")' == 'G1 FAIL' ]]"
 for want in scenicplus:pins scenicplus:smoke_test scenicplus:java scenicplus:mallet scplus-pairing:activate scplus-pairing:preflight_pairing; do
     chk "G1 fail-multi: $want FAIL reported" bash -c "[[ ' $F' == *' $want '* ]]"
+done
+
+hdr "G1 approved pin exceptions (decision B9)"
+# A second repo copy whose pairing_env.yml pins pyyaml one patch BELOW what the fixture pairing env has
+# (the env wraps PY_PAIR), so _check_pins reports exactly one drift row.
+rsync -a --exclude .git --exclude __pycache__ "$RUN/repo/" "$RUN/repo_drift/"
+HAVE_YAML="$("$PY_PAIR" -c 'import importlib.metadata as m; print(m.version("PyYAML"))')"
+"$PY_IO" - "$RUN/repo_drift/03_pipeline/pairing_env.yml" "$HAVE_YAML" <<'PYEOF'
+import re, sys
+p, have = sys.argv[1], sys.argv[2]
+maj, mi, pa = have.split(".")[:3]
+low = f"{maj}.{mi}.{int(pa) - 1}" if int(pa) > 0 else f"{maj}.{int(mi) - 1}.99"
+s = open(p).read(); n = len(re.findall(r"^\s*- pyyaml=\S+", s, re.M)); assert n == 1, n
+open(p, "w").write(re.sub(r"^(\s*- pyyaml=)\S+", r"\g<1>" + low, s, flags=re.M)); print(low)
+PYEOF
+LOW_YAML="$(grep -oE 'pyyaml=[0-9.]+' "$RUN/repo_drift/03_pipeline/pairing_env.yml" | cut -d= -f2)"
+runjob_code() {  # runjob_code <code dir> <scenario> <sbatch>
+    ( cd "$RUN/runs/$2" && B2_CODE="$1" B2_ENV="$RUN/envs/$2.env" \
+        bash "$1/slurm/$3" > "jobs/${3%.sbatch}.out" 2> "jobs/${3%.sbatch}.err" )
+}
+row() { awk -F'\t' -v e="$2" -v c="$3" '$1==e && $2==c {print $3}' "$RUN/runs/$1/00_env_check/ENV_CHECK_SUMMARY.tsv"; }
+for case in exc_ok exc_none exc_wrong; do
+    case "$case" in
+        exc_ok)    X="pyyaml:$LOW_YAML:$HAVE_YAML" ;;
+        exc_none)  X="" ;;
+        exc_wrong) X="pyyaml:$LOW_YAML:9.9.9" ;;
+    esac
+    mkenv "g1_$case" B2_CODE_EXPECTED="$RUN/repo_drift" SCPLUS_ENV="$FB/envs/fx_scplus" PAIRING_ENV="$FB/envs/fx_pairing" \
+        "PAIRING_PIN_EXCEPTIONS=\"$X\"" "${ENV_ADD[@]}"
+    runjob_code "$RUN/repo_drift" "g1_$case" b2_env_check.sbatch; rc=$?
+    R1="$(first_line "$RUN/runs/g1_$case/00_env_check/G1_RESULT.txt")"; P="$(row "g1_$case" scplus-pairing pins)"
+    if [[ $case == exc_ok ]]; then
+        chk "B9 $case: exit 0, 'G1 PASS', pairing pins EXCEPTION (got $rc / $R1 / $P)" bash -c "[[ $rc -eq 0 && '$R1' == 'G1 PASS' && '$P' == EXCEPTION ]]"
+        chk "B9 $case: G1_RESULT lists the approved exception" grep -q "approved exceptions (B9): 1" "$RUN/runs/g1_$case/00_env_check/G1_RESULT.txt"
+    else
+        chk "B9 $case: non-zero, 'G1 FAIL', pairing pins FAIL (got $rc / $R1 / $P)" bash -c "[[ $rc -ne 0 && '$R1' == 'G1 FAIL' && '$P' == FAIL ]]"
+    fi
 done
 
 hdr "_check_pins floor on the pairing mirror (informational + regression)"
