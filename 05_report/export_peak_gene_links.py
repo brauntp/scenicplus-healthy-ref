@@ -104,6 +104,47 @@ def parse_regions(regions: pd.Series) -> pd.DataFrame:
     }, index=regions.index)
 
 
+def nearest_tss_any_gene(peaks: pd.DataFrame, annot_path: Path) -> pd.DataFrame:
+    """Distance from each peak to the nearest TSS of ANY annotated gene (S7 item 2).
+
+    peaks: unique rows with peak_chrom, peak_start, peak_end (the region name's
+    coordinates, end exclusive). TSSs: the Transcription_Start_Site column of every
+    row of the genome annotation (all transcripts of all genes). Distance is 0 when
+    a TSS lies inside [start, end), else bp to the nearer peak edge. No cutoff.
+    """
+    if not annot_path.exists():
+        sys.exit(f"ERROR: --genome-annotation {annot_path} not found")
+    ann = pd.read_table(annot_path)
+    need = {"Chromosome", "Gene", "Transcription_Start_Site"}
+    if need - set(ann.columns):
+        sys.exit(f"ERROR: {annot_path} lacks {sorted(need - set(ann.columns))} "
+                 f"(found {list(ann.columns)})")
+    ann = ann.dropna(subset=["Transcription_Start_Site"])
+    dist = np.full(len(peaks), -1, dtype=np.int64)
+    gene = np.full(len(peaks), "", dtype=object)
+    for chrom, idx in peaks.groupby("peak_chrom").indices.items():
+        a = ann[ann["Chromosome"].astype(str) == str(chrom)]
+        if a.empty:
+            continue                                   # stays -1 / "" (reported)
+        t = a["Transcription_Start_Site"].to_numpy(np.int64)
+        o = np.argsort(t, kind="stable")
+        t, g = t[o], a["Gene"].astype(str).to_numpy()[o]
+        st = peaks["peak_start"].to_numpy(np.int64)[idx]
+        en = peaks["peak_end"].to_numpy(np.int64)[idx]
+        j = np.searchsorted(t, st, side="left")        # first TSS >= start
+        jr = np.minimum(j, len(t) - 1)
+        inside = (j < len(t)) & (t[jr] < en)
+        right = np.where(j < len(t), t[jr] - (en - 1), np.iinfo(np.int64).max)
+        jl = np.maximum(j - 1, 0)
+        left = np.where(j > 0, st - t[jl], np.iinfo(np.int64).max)
+        d = np.where(inside, 0, np.minimum(left, right))
+        gi = np.where(inside | (right <= left), jr, jl)
+        dist[idx] = d
+        gene[idx] = g[gi]
+    return pd.DataFrame({"nearest_tss_any_gene_bp": dist,
+                         "nearest_tss_any_gene": gene}, index=peaks.index)
+
+
 def load_adjacency(path: Path, chunk: int) -> pd.DataFrame:
     if not path.exists():
         sys.exit(f"ERROR: adjacency not found: {path}\n"
@@ -142,6 +183,10 @@ def main() -> None:
     ap.add_argument("--top-n-per-gene", type=int, default=20,
                     help="per-gene cap in the 'high' set by importance; 0 disables")
     ap.add_argument("--no-bedpe", action="store_true")
+    ap.add_argument("--genome-annotation", type=Path, default=None,
+                    help="genome_annotation.tsv used by the run; adds per-peak "
+                         "nearest_tss_any_gene_bp / nearest_tss_any_gene (build 2, "
+                         "S7). No cutoff is applied.")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +232,21 @@ def main() -> None:
     print("-- writing --------------------------------------------------------")
     coords = parse_regions(df["region"])
     out = pd.concat([df, coords], axis=1)
+    tss_note = "- nearest-TSS-of-any-gene columns: not produced (no `--genome-annotation`)."
+    if args.genome_annotation is not None:
+        upk = out[["region", "peak_chrom", "peak_start", "peak_end"]].drop_duplicates("region")
+        near = nearest_tss_any_gene(upk.reset_index(drop=True), args.genome_annotation)
+        near.index = upk["region"].to_numpy()
+        out = out.join(near, on="region")
+        n_none = int((near["nearest_tss_any_gene_bp"] < 0).sum())
+        n_zero = int((near["nearest_tss_any_gene_bp"] == 0).sum())
+        print(f"  nearest TSS of any gene: {len(near):,} peaks; {n_zero:,} contain a TSS; "
+              f"median {near['nearest_tss_any_gene_bp'][near['nearest_tss_any_gene_bp'] >= 0].median():,.0f} bp"
+              + (f"; {n_none:,} on a chromosome with no annotated TSS (-1)" if n_none else ""))
+        tss_note = (f"- `nearest_tss_any_gene_bp` / `nearest_tss_any_gene` — per peak, bp to the nearest\n"
+                    f"  annotated TSS of ANY gene in `{args.genome_annotation}` (0 = a TSS inside the\n"
+                    f"  peak; -1 = no TSS on that chromosome). No cutoff applied here: the promoter\n"
+                    f"  bleed-through rule is applied downstream.")
     pq = write_table(out, args.out_dir, "peak_gene_links")
     print(f"  {pq.name:<30} {pq.stat().st_size/1024**2:>8.1f} MB  (all {n_link:,})")
 
@@ -283,6 +343,7 @@ outside this project.
 - `peak_gene_links_high.tsv` — `|rho| >= {args.min_abs_rho}`, top
   {args.top_n_per_gene} per gene by importance
 {bedpe_note}
+{tss_note}
 
 ## Caveats that travel with the data
 
@@ -293,12 +354,14 @@ outside this project.
    different cells matched through a shared embedding, so every link inherits the
    pairing's error. Pairing QC flagged both erythroid groups as the worst
    cross-modal alignments — treat erythroid-specific links with more caution.
-3. **The search space bounds what can be found**: ±150 kb from TSS, capped by
-   chromosome boundaries. Longer-range interactions are absent by construction,
-   not by evidence.
+3. **The search space bounds what can be found**: each gene BODY extended
+   150 kb upstream of its start and 150 kb downstream of its end (scenicplus
+   v1.0a2 get_search_space; no gene-boundary truncation; promoters kept; capped
+   only by chromosome ends). Longer-range interactions are absent by
+   construction, not by evidence.
 4. **Aggregation limits resolution.** Metacells average ~50 cells, so a link
    present in a small subpopulation inside a cell type will be diluted.
-5. **Peaks are the reference's own consensus set** (393,832 peaks). To use these
+5. **Peaks are the reference's own consensus set** ({n_peak:,} peaks linked here). To use these
    links against another dataset the peaks must be re-mapped, and partial overlap
    will lose links.
 """)

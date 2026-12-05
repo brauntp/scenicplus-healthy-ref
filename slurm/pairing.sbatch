@@ -1,187 +1,134 @@
 #!/usr/bin/env bash
 # =============================================================================
-# GLUE-anchored metacell pairing -- SLURM submit script (ARC)
+# GLUE-anchored metacell pairing -- BUILD 2 (SPEC_scenicplus_build2 S1-S4, G4/G5)
 # =============================================================================
-# Submit:
-#     mkdir -p jobs                      # once; SLURM will not create it
-#     sbatch slurm/pairing.sbatch
+# Two modes, same inputs and parameters (all from config/build2.env):
 #
-# Reads rna.h5ad + atac.h5ad + atac_labels.tsv, writes ACC_GEX.h5mu.
-# NOT a login-node job: it holds ~10 GB of sparse input and allocates ~40 GB of
-# dense metacell matrices.
+#   dry-run  plan only: sha256 pins, exact-name joins, labels, RNA QC stop, then
+#            the G4 gate -- exactly EXPECT_GROUPS groups / EXPECT_METACELLS
+#            metacells (exit 3 otherwise). Writes RUN_DIR/02_pairing_dryrun/.
+#   run      the pairing: ACC_GEX.h5mu + diagnostics (+ Granja agreement flags) +
+#            membership map + donor composition + S4 self-check, then
+#            validate_h5mu.py (G5 part 1). Writes RUN_DIR/02_pairing/.
 #
-# ORDER OF OPERATIONS -- the env comes FIRST. --dry-run imports numpy, scipy
-# and anndata like the real run does, so it needs the env too; it is cheap in
-# TIME and MEMORY, not in dependencies.
+# Submit FROM RUN_DIR (logs -> RUN_DIR/jobs), dry run first:
+#   cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_build2
+#   sbatch --mem=48G --time=01:00:00 --cpus-per-task=4 \
+#       /home/groups/MaxsonLab/braun/analysis/scenicplus-healthy-ref-build2/slurm/pairing.sbatch dry-run
+#   sbatch /home/groups/MaxsonLab/braun/analysis/scenicplus-healthy-ref-build2/slurm/pairing.sbatch run
 #
-#   1.  mamba env create -f 03_pipeline/pairing_env.yml      # once, ~1 min
-#   2.  conda activate scplus-pairing
-#   3.  python 02_pair/aggregate_atac_sparse.py ... --dry-run    # login node OK
-#   4.  sbatch --account=... --partition=... slurm/pairing.sbatch
-#
-# Step 3 prints the exact metacell count, the dense footprint and a --mem
-# recommendation read from your actual data. If it disagrees with the #SBATCH
-# --mem below, trust the dry run.
+# Memory (run): dense output 37.2 GB at 24,108 metacells (S3 arithmetic) plus the
+# sparse inputs; build 1 ran 40.4 GB of output at --mem=80G. --max-dense-gb is
+# derived from the job's own --mem (60%), as in build 1.
+# The build-1 version of this script (setenv.sh, outputs in the repo) is at tag build1.
 # =============================================================================
-
-# Partition and log layout follow maxsonBraunLab/cutTag-pipeline house style:
-# partition "batch", logs under jobs/<name>_%j.{out,err}. No --account: neither
-# cutTag-pipeline's wrappers nor the lab's snakemake SLURM profile set one, and
-# the default account (maxsonlab) applies.
-#     sbatch slurm/pairing.sbatch
-#SBATCH --job-name=glue_pairing
+#SBATCH --job-name=b2_pairing
 #SBATCH --partition=batch
-
-# --- one node, one task ------------------------------------------------------
-# The work is a sequence of sparse matrix products (scipy) plus kNN in a 50-dim
-# latent space (numpy). Both are single-process; the parallelism that exists is
-# inside BLAS, so cores help the kNN and nothing else. This is a MEMORY job, not
-# a core-count job -- do not request 64 cores expecting it to go faster.
+#SBATCH --exclude=cnode-07-[5-29],cnode-08-[1-35]
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=80G
 #SBATCH --time=04:00:00
+#SBATCH --output=jobs/%x-%j.out
+#SBATCH --error=jobs/%x-%j.err
 
-# jobs/ rather than slurm/logs/, matching cutTag-pipeline. SLURM will NOT
-# create the directory and silently discards output if it is missing, so
-# `mkdir -p jobs` before the first submit. (The lab README instructs creating
-# jobs/ if absent; the silent-discard consequence is SLURM's own behaviour, not
-# something the README states.)
-#SBATCH --output=jobs/pairing_%j.out
-#SBATCH --error=jobs/pairing_%j.err
-# #SBATCH --mail-type=END,FAIL
-# #SBATCH --mail-user=you@ohsu.edu
-
-# No `set -e`: the aggregation and the validator each capture their own status,
-# so a nonzero aggregation still reaches the validator and the closing guidance
-# instead of aborting the script silently. Input checks below exit explicitly.
 set -uo pipefail
+MODE="${1:-}"
+case "$MODE" in dry-run|run) ;; *) echo "usage: sbatch pairing.sbatch dry-run|run" >&2; exit 2 ;; esac
 
-# --- paths and parameters ----------------------------------------------------
-# A batch job does NOT inherit the shell variables you exported at a prompt, so
-# source the project's own settings. Edit setenv.sh, not this file.
-cd "$SLURM_SUBMIT_DIR" || exit 1
-if [[ -f setenv.sh ]]; then
-    # shellcheck disable=SC1091
-    source setenv.sh
-else
-    echo "ERROR: setenv.sh not found in $SLURM_SUBMIT_DIR" >&2
-    exit 1
-fi
+B2_CODE="${B2_CODE:-/home/groups/MaxsonLab/braun/analysis/scenicplus-healthy-ref-build2}"
+# shellcheck disable=SC1091
+source "$B2_CODE/slurm/build2_lib.sh" || exit 1
+b2_init "pairing-$MODE"
+b2_require_gate "$RUN_DIR/$D_ENV/G1_RESULT.txt" "G1 PASS"      # S8: env verification before any data job
 
-OUT="${PAIRED:-ACC_GEX.h5mu}"
+if [[ "$MODE" == dry-run ]]; then OUTDIR="$RUN_DIR/${D_PAIR}_dryrun"; else OUTDIR="$RUN_DIR/$D_PAIR"; fi
+[[ "$H5MU_GROUP_KEY" == "$RNA_GROUP_KEY" ]] || \
+    b2_die "H5MU_GROUP_KEY must equal RNA_GROUP_KEY (the h5mu obs column is named by --group-key)"
+[[ "$MODE" == run && -e "$RUN_DIR/$PAIRED_H5MU" ]] && b2_die "$RUN_DIR/$PAIRED_H5MU exists; refusing to overwrite"
+b2_fresh_dir "$OUTDIR"
+# The shell pins the same files the script pins: a mismatch here costs seconds.
+b2_sha256_check "$RNA_H5AD"             "$RNA_H5AD_SHA256"
+b2_sha256_check "$ATAC_H5AD"            "$ATAC_H5AD_SHA256"
+b2_sha256_check "$RNA_GLUE_H5AD"        "$RNA_GLUE_H5AD_SHA256"
+b2_sha256_check "$ATAC_GLUE_H5AD"       "$ATAC_GLUE_H5AD_SHA256"
+b2_sha256_check "$ATAC_LABELS_TSV"      "$ATAC_LABELS_SHA256"
+b2_sha256_check "$GRANJA_AGREEMENT_TSV" "$GRANJA_AGREEMENT_SHA256"
 
-# Refuse before queue time is spent rather than failing deep in h5py.
-for f in "$REF/rna.h5ad" "$REF/atac.h5ad" "$LABELS"; do
-    if [[ ! -f "$f" ]]; then
-        echo "ERROR: missing input: $f" >&2
-        [[ "$f" == /*.h5ad && "$(dirname "$f")" == "/" ]] && \
-            echo "       (parent is '/', so REF was empty -- check setenv.sh)" >&2
-        exit 1
-    fi
-done
-echo "inputs verified under REF=$REF"
-
-# --- environment -------------------------------------------------------------
-# This step needs anndata + mudata + scipy, so the h5py-only interpreter that
-# ran the inspectors will NOT work. Build the env once:
-#     mamba env create -f 03_pipeline/pairing_env.yml
-# Set these three, then the script parses and runs. They are shell variables
-# rather than bare <PLACEHOLDER> tokens so that `bash -n slurm/pairing.sbatch`
-# succeeds on an unedited checkout -- a literal <TOKEN> is a redirection to a
-# file named TOKEN and makes the file a syntax error, which hides any REAL
-# syntax error until submit time.
-PAIRING_ENV="scplus-pairing"          # matches 03_pipeline/pairing_env.yml
-
-# House style in cutTag-pipeline is to `conda activate` BEFORE sbatch and let
-# the job inherit it (sbatch exports the environment by default). Honour that
-# when it is already active, and fall back to activating here otherwise, so the
-# script works either way.
-if [[ "${CONDA_DEFAULT_ENV:-}" == "$PAIRING_ENV" ]]; then
-    echo "using inherited conda env: $CONDA_DEFAULT_ENV"
-else
-    CONDA_BASE="${CONDA_BASE:-$HOME/miniconda3}"
-    if [[ -f "$CONDA_BASE/etc/profile.d/conda.sh" ]]; then
-        # shellcheck disable=SC1091
-        source "$CONDA_BASE/etc/profile.d/conda.sh"
-        conda activate "$PAIRING_ENV"
-        echo "activated conda env: $PAIRING_ENV (from $CONDA_BASE)"
-    else
-        echo "ERROR: '$PAIRING_ENV' is not active and no conda.sh under" >&2
-        echo "       CONDA_BASE=$CONDA_BASE." >&2
-        echo "       Either 'conda activate $PAIRING_ENV' before sbatch (house" >&2
-        echo "       style), or set CONDA_BASE at the top of this script." >&2
-        exit 1
-    fi
-fi
-
-python -c "import anndata, mudata, scipy, numpy; \
+b2_activate "$PAIRING_ENV"
+b2_env_record "$OUTDIR"
+python -c "import anndata, mudata, scipy, numpy, h5py; \
 print('env ok:', 'anndata', anndata.__version__, 'mudata', mudata.__version__, \
-      'scipy', scipy.__version__, 'numpy', numpy.__version__)"
+      'scipy', scipy.__version__, 'numpy', numpy.__version__, 'h5py', h5py.__version__)" \
+    || b2_die "pairing env cannot import its libraries"
 
-# --- guard rail --------------------------------------------------------------
-# Refuse rather than get OOM-killed an hour in. 60% of --mem leaves room for the
-# sparse inputs, the h5mu write buffer, and interpreter overhead.
-# Parse the unit -- do not assume MB. 'mem=80G' previously had its 'G' stripped
-# and was read as 80 MB, giving --max-dense-gb 0, which silently DISABLED the
-# guard (0 means "no limit") instead of setting it to 48.
-MEM_RAW=$(scontrol show job "$SLURM_JOB_ID" 2>/dev/null \
-          | grep -oE 'mem=[0-9]+[KMGT]?' | head -1 | sed 's/mem=//')
+# --- guard rail: --max-dense-gb = 60% of the job's --mem (unit parsed, not assumed)
+MEM_RAW=$(scontrol show job "${SLURM_JOB_ID:-0}" 2>/dev/null | grep -oE 'mem=[0-9]+[KMGT]?' | head -1 | sed 's/mem=//')
 MEM_GB=0
 if [[ -n "$MEM_RAW" ]]; then
-    NUM="${MEM_RAW//[!0-9]/}"
-    UNIT="${MEM_RAW//[0-9]/}"
+    NUM="${MEM_RAW//[!0-9]/}"; UNIT="${MEM_RAW//[0-9]/}"
     case "${UNIT:-M}" in
-        K) MEM_GB=$(( NUM / 1048576 )) ;;
-        M) MEM_GB=$(( NUM / 1024 )) ;;
-        G) MEM_GB=$NUM ;;
-        T) MEM_GB=$(( NUM * 1024 )) ;;
+        K) MEM_GB=$(( NUM / 1048576 )) ;; M) MEM_GB=$(( NUM / 1024 )) ;;
+        G) MEM_GB=$NUM ;;                 T) MEM_GB=$(( NUM * 1024 )) ;;
     esac
 fi
-if [[ "$MEM_GB" -gt 0 ]]; then
-    MAX_DENSE=$(( MEM_GB * 6 / 10 ))
-    echo "job memory ${MEM_RAW} = ${MEM_GB} GB -> --max-dense-gb ${MAX_DENSE}"
-else
-    MAX_DENSE=48
-    echo "could not read job memory (scontrol said '${MEM_RAW:-nothing}');" \
-         "falling back to --max-dense-gb ${MAX_DENSE}"
-fi
+if [[ "$MEM_GB" -gt 0 ]]; then MAX_DENSE=$(( MEM_GB * 6 / 10 )); else MAX_DENSE=48; fi
+echo "job memory ${MEM_RAW:-unknown} -> --max-dense-gb ${MAX_DENSE}"
 
-mkdir -p jobs
+# NO --use-raw: rna.h5ad X is raw int32 counts.
+ARGS=(
+    --atac "$ATAC_H5AD" --rna "$RNA_H5AD"
+    --rna-latent-h5ad "$RNA_GLUE_H5AD" --atac-latent-h5ad "$ATAC_GLUE_H5AD"
+    --latent-key "$LATENT_KEY"
+    --pin "$RNA_H5AD=$RNA_H5AD_SHA256" --pin "$ATAC_H5AD=$ATAC_H5AD_SHA256"
+    --pin "$RNA_GLUE_H5AD=$RNA_GLUE_H5AD_SHA256" --pin "$ATAC_GLUE_H5AD=$ATAC_GLUE_H5AD_SHA256"
+    --pin "$ATAC_LABELS_TSV=$ATAC_LABELS_SHA256"
+    --pin "$GRANJA_AGREEMENT_TSV=$GRANJA_AGREEMENT_SHA256"
+    --require-pins
+    --obs-tsv "$ATAC_LABELS_TSV" --obs-tsv-id-col "$ATAC_LABELS_ID_COL" --obs-tsv-exact
+    --group-key "$RNA_GROUP_KEY" --group-key-atac "$ATAC_GROUP_KEY"
+    --rna-qc-key "$RNA_QC_KEY" --rna-qc-pass "$RNA_QC_PASS"
+    --donor-key-rna "$RNA_DONOR_KEY" --donor-key-atac "$ATAC_DONOR_KEY"
+    --cells-per-metacell "$K" --oversample "$OVERSAMPLE"
+    --min-metacells-per-group "$FLOOR" --min-cells-per-group "$MIN_CELLS"
+    --seed "$PAIR_SEED"
+    --expect-groups "$EXPECT_GROUPS" --expect-metacells "$EXPECT_METACELLS"
+    --max-dense-gb "$MAX_DENSE"
+    --group-flags "$GRANJA_AGREEMENT_TSV" --group-flags-prefix granja_
+)
+
+TIMEV=(); /usr/bin/time -v true >/dev/null 2>&1 && TIMEV=(/usr/bin/time -v)   # GNU time only
+
+if [[ "$MODE" == dry-run ]]; then
+    ${TIMEV[@]+"${TIMEV[@]}"} python "$B2_CODE/02_pair/aggregate_atac_sparse.py" "${ARGS[@]}" \
+        --out "$OUTDIR/ACC_GEX.h5mu" --dry-run 2>&1 | tee "$OUTDIR/dry_run.log"
+    RC=${PIPESTATUS[0]}
+    if ! grep -q "^GATE G4 PASS" "$OUTDIR/dry_run.log"; then
+        echo "G4 is not PASS (python exit $RC)" >&2
+        [[ $RC -eq 0 ]] && RC=3
+    fi
+    echo "G4 dry-run exit: $RC   (0 = PASS; 3 = groups/metacells differ from the approved arithmetic)"
+    b2_finish "$RC"
+fi
 
 echo "=== pairing started $(date) on $(hostname) ==="
-/usr/bin/time -v python 02_pair/aggregate_atac_sparse.py \
-    --atac                "$REF/atac.h5ad" \
-    --rna                 "$REF/rna.h5ad" \
-    --obs-tsv             "$LABELS" \
-    --latent-key          X_glue \
-    --group-key           "$GROUP_KEY" \
-    `# NO --use-raw: rna.h5ad X is already raw int32 counts and has no .raw` \
-    --cells-per-metacell  "$K" \
-    --oversample          "$OVERSAMPLE" \
-    --min-metacells-per-group "$FLOOR" \
-    --min-cells-per-group "$MIN_CELLS" \
-    --max-dense-gb        "$MAX_DENSE" \
-    --out                 "$OUT" \
-    --diagnostics         pairing_diagnostics
+${TIMEV[@]+"${TIMEV[@]}"} python "$B2_CODE/02_pair/aggregate_atac_sparse.py" "${ARGS[@]}" \
+    --out "$RUN_DIR/$PAIRED_H5MU" \
+    --diagnostics "$OUTDIR/pairing_diagnostics" \
+    --membership-dir "$OUTDIR" --selfcheck-per-group "$SELFCHECK_PER_GROUP"
 AGG_RC=$?
-echo "=== pairing finished $(date) ==="
+echo "=== pairing finished $(date) (exit $AGG_RC) ==="
 
-# --- verify the handoff before anything downstream depends on it -------------
-python 03_pipeline/validate_h5mu.py "$OUT"
-VAL_RC=$?
-echo "aggregate exit: $AGG_RC   validate exit: $VAL_RC"
-
-echo
-echo "Next: place $OUT at output_data.combined_GEX_ACC_mudata in the SCENIC+"
-echo "config so snakemake treats prepare_GEX_ACC as already satisfied, then"
-echo "read pairing_diagnostics.csv -- the median_crossmodal_gap column tells"
-echo "you which cell types paired badly, and independent_metacell_equiv is the"
-echo "honest denominator for how well any eRegulon is supported."
-
-if [[ ${AGG_RC:-1} -ne 0 || ${VAL_RC:-1} -ne 0 ]]; then
-    echo "one or more steps failed -- see the exits above" >&2
-    exit 2
+VAL_RC=1
+if [[ -f "$RUN_DIR/$PAIRED_H5MU" ]]; then
+    python "$B2_CODE/03_pipeline/validate_h5mu.py" "$RUN_DIR/$PAIRED_H5MU"
+    VAL_RC=$?
 fi
-exit 0
+( cd "$OUTDIR" && sha256sum membership_rna.tsv.gz membership_atac.tsv.gz \
+      metacell_donor_composition_rna.tsv metacell_donor_composition_atac.tsv \
+      pairing_diagnostics.csv pairing_diagnostics.json > SHA256SUMS 2>/dev/null ) || true
+echo "aggregate+self-check exit: $AGG_RC   validate_h5mu exit: $VAL_RC"
+echo "G5 next: slurm/qc_paired.sbatch (report to Ted)."
+if [[ $AGG_RC -eq 0 && $VAL_RC -eq 0 ]]; then b2_finish 0; fi
+b2_finish 2

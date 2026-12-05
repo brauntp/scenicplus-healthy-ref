@@ -77,16 +77,18 @@
 
 
 input_data:
-  # -- cisTopic object (.pkl) from pycisTopic. ONLY consumed by
-  #    prepare_GEX_ACC_{multiome,non_multiome}, which we bypass. Snakemake still
-  #    evaluates this string when building the DAG, so it must be a real,
-  #    existing path or the DAG build fails on a missing input. Point it at the
-  #    cisTopic object you actually built in 01_atac/ -- it is cheap and it keeps
-  #    provenance honest. BRANCH-DEAD for us (rule never fires).
+  # -- cisTopic object (.pkl). ONLY consumed by prepare_GEX_ACC_{multiome,
+  #    non_multiome}, which never fires because the paired object at
+  #    output_data.combined_GEX_ACC_mudata already exists. This file must stay
+  #    ABSENT (RUNBOOK, 'The absent cisTopic object is a safety guard'): if the
+  #    paired object ever went missing, an absent input makes the rebuild abort
+  #    instead of silently re-pairing at random. Build 1 ran with it absent; build 2
+  #    checks it (make_config.sh, check_g6.py G6, run_cistopic.py --guard-path).
+  #    An earlier comment here said to point it at a real object -- that was wrong.
   cisTopic_obj_fname: "<ABS_PATH>/01_atac/cistopic_obj.pkl"
 
   # -- scRNA AnnData (.h5ad). Same story as above: read only by the bypassed
-  #    prepare_GEX_ACC rule, but must exist for the DAG to build.
+  #    prepare_GEX_ACC rule; kept ABSENT as the same guard.
   #    BRANCH-DEAD for us.
   GEX_anndata_fname: "<ABS_PATH>/00_rna/rna_processed.h5ad"
 
@@ -106,12 +108,12 @@ input_data:
   #    dominant memory term of the whole pipeline -- a human v10 SCREEN
   #    regions-vs-motifs ranking is ~1.1M regions x ~34k motifs. Size this
   #    against the sbatch --mem, not the other way round.
-  ctx_db_fname: "<ABS_PATH>/resources/cistarget_db/<DB_PREFIX>.regions_vs_motifs.rankings.feather"
+  ctx_db_fname: "<CTX_DB_DIR>/<DB_PREFIX>.regions_vs_motifs.rankings.feather"
 
   # -- DEM SCORES database (.regions_vs_motifs.scores.feather). NOTE: DEM needs
   #    the *scores* file, cisTarget needs the *rankings* file. They are
   #    different files from the same database build; swapping them fails late.
-  dem_db_fname: "<ABS_PATH>/resources/cistarget_db/<DB_PREFIX>.regions_vs_motifs.scores.feather"
+  dem_db_fname: "<CTX_DB_DIR>/<DB_PREFIX>.regions_vs_motifs.scores.feather"
 
   # -- Motif-to-TF annotation table (motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl
   #    for human). Must match `params_motif_enrichment.annotation_version`
@@ -122,7 +124,7 @@ input_data:
   # earlier version pointed at a separate resources/motif_annotations/,
   # which no step creates, so the motif-enrichment rule would have failed
   # on a missing file after cisTarget had loaded a 33 GiB database.
-  path_to_motif_annotations: "<ABS_PATH>/resources/cistarget_db/motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl"
+  path_to_motif_annotations: "<CTX_DB_DIR>/motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl"
 
 
 output_data:
@@ -146,7 +148,7 @@ output_data:
   # resolve against --directory. This one is a pre-built input, it lives at the
   # repo root next to the pairing job that wrote it, and a relative value here
   # resolved against the workdir (03_pipeline/) instead -- where it is not.
-  combined_GEX_ACC_mudata: "<ABS_PATH>/ACC_GEX.h5mu"
+  combined_GEX_ACC_mudata: "<PAIRED_MUDATA>"
 
   # Motif enrichment results (hdf5 pickles of pycistarget result objects).
   dem_result_fname: "dem_results.hdf5"

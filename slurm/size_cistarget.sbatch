@@ -35,6 +35,7 @@
 #     sbatch --partition=... slurm/size_cistarget.sbatch
 #SBATCH --job-name=size_ctx
 #SBATCH --partition=batch
+#SBATCH --exclude=cnode-07-[5-29],cnode-08-[1-35]
 #SBATCH --cpus-per-task=1
 # One bounded column read plus line counting. 8G is generous; it measured
 # 283 MB peak on a 3.04 GB fixture after the fix.

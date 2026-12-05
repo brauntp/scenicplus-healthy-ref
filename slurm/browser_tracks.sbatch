@@ -20,6 +20,7 @@
 #
 #SBATCH --job-name=browser_tracks
 #SBATCH --partition=batch
+#SBATCH --exclude=cnode-07-[5-29],cnode-08-[1-35]
 #SBATCH --cpus-per-task=2
 # 16G. The streaming block dominates: 8,000 peaks x 25,323 metacells float32 is
 # 0.75 GB resident, and the measured overhead factor on this object was 5-6.5x

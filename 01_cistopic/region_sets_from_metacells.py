@@ -44,7 +44,11 @@ METHOD
 For each group in `--group-key`, a one-vs-rest comparison on the metacell
 accessibility matrix:
 
-  * effect size  = mean(in-group) - mean(rest), on the matrix as stored
+  * effect size  = log2 fold change on a pseudocount,
+                   log2(mean(in-group) + 1e-6) - log2(mean(rest) + 1e-6)
+                   (the code below; an earlier docstring said 'difference of
+                   means', which was wrong). Ranking by it favours regions
+                   that are near-closed in all other groups.
   * significance = Mann-Whitney U, per region, BH-corrected within the group
   * a region enters the group's BED if it clears BOTH `--min-log2fc` and
     `--fdr`, capped at `--max-regions` by effect size

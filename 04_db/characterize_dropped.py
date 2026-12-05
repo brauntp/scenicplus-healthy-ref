@@ -131,6 +131,18 @@ def main():
     ap.add_argument("--obs-tsv", type=Path, default=None,
                     help="sidecar labels, if the object has no group column")
     ap.add_argument("--group-key", default="predicted_CellType_Broad")
+    ap.add_argument("--obs-id-col", default=None,
+                    help="build 2 (S2): column of --obs-tsv holding cell names. "
+                         "When given, labels are joined to the object's "
+                         "obs_names BY NAME and the sidecar is used even if the "
+                         "object has a column of the same name; the job stops "
+                         "unless the two name sets are identical (no missing, "
+                         "no extra, no duplicate cell) and no label is empty. "
+                         "Without it, build-1 behaviour (row order) is kept.")
+    ap.add_argument("--require-complete-audit", action="store_true",
+                    help="build 2 (S5): stop unless the --per-peak region ids "
+                         "and the object's var_names are the same set (build 1 "
+                         "only warned and counted absent peaks as dropped).")
     ap.add_argument("--out", type=Path, required=True, help="output prefix")
     ap.add_argument("--no-plot", action="store_true")
     args = ap.parse_args()
@@ -170,7 +182,42 @@ def main():
         obs = f["obs"]
         obs_names = _strings(obs[_index_key(obs)])
         groups = (_read_categorical(obs, args.group_key)
-                  if args.group_key in obs else None)
+                  if args.group_key in obs and args.obs_id_col is None
+                  else None)
+
+    if args.obs_id_col is not None:
+        # build 2 (S2): exact cell-name join, never positional
+        if args.obs_tsv is None:
+            sys.exit("ERROR: --obs-id-col needs --obs-tsv")
+        side = pd.read_csv(args.obs_tsv, sep="\t",
+                           dtype={args.obs_id_col: str}, keep_default_na=False)
+        for c in (args.obs_id_col, args.group_key):
+            if c not in side.columns:
+                sys.exit(f"ERROR: '{c}' not in {args.obs_tsv} "
+                         f"(columns: {list(side.columns)[:8]})")
+        ids = side[args.obs_id_col].astype(str)
+        if ids.duplicated().any():
+            sys.exit(f"ERROR: {int(ids.duplicated().sum()):,} duplicated cell "
+                     f"names in {args.obs_tsv}:{args.obs_id_col}")
+        if len(set(obs_names)) != len(obs_names):
+            sys.exit("ERROR: duplicated obs_names in the object")
+        s_obj, s_side = set(obs_names), set(ids)
+        n_miss, n_extra = len(s_obj - s_side), len(s_side - s_obj)
+        if n_miss or n_extra:
+            ex = sorted(s_obj - s_side)[:3] + sorted(s_side - s_obj)[:3]
+            sys.exit(f"ERROR: cell names differ between {args.atac} and "
+                     f"{args.obs_tsv}: {n_miss:,} object cells without a label "
+                     f"row, {n_extra:,} label rows not in the object "
+                     f"(e.g. {ex}). Exact name match is required (S2).")
+        lab = side.set_index(ids)[args.group_key].astype(str)
+        groups = lab.reindex(obs_names).to_numpy()
+        empty = [g for g in groups if g.strip() == "" or g.lower() in ("nan", "na", "none")]
+        if empty:
+            sys.exit(f"ERROR: {len(empty):,} cells have an empty/NA "
+                     f"'{args.group_key}' label in {args.obs_tsv}")
+        print(f"[labels] '{args.group_key}' joined by name from {args.obs_tsv}:"
+              f"{args.obs_id_col} ({len(groups):,} cells, all matched exactly, "
+              f"{len(set(groups))} groups)")
 
     if groups is None:
         if args.obs_tsv is None:
@@ -189,6 +236,16 @@ def main():
         print(f"[labels] taken from {args.obs_tsv} by row order "
               f"({len(groups):,} rows match cell count)")
 
+    if args.require_complete_audit:
+        s_peaks, s_audit = set(peaks), set(rep_map)
+        if len(s_peaks) != len(peaks) or s_peaks != s_audit or len(rep_map) != len(pp):
+            sys.exit(f"ERROR: --require-complete-audit: {len(s_peaks - s_audit):,} "
+                     f"object peaks absent from {args.per_peak}, "
+                     f"{len(s_audit - s_peaks):,} audit rows not in the object, "
+                     f"{len(pp) - len(rep_map):,} duplicated audit ids, "
+                     f"{len(peaks) - len(s_peaks):,} duplicated var_names. The "
+                     "audit must have been run on exactly this object's peaks.")
+        print(f"[peaks] audit ids == object var_names ({len(peaks):,} peaks)")
     rep = np.array([rep_map.get(p, False) for p in peaks])
     missing = sum(1 for p in peaks if p not in rep_map)
     if missing:

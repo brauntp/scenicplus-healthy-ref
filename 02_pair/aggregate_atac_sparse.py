@@ -42,10 +42,33 @@ Usage
 This is a drop-in replacement for the `glue_metacells.py` ATAC input path when
 imputation will not fit: it performs the SAME GLUE-anchored pairing, but reads
 raw sparse counts instead of a dense imputed matrix.
+
+BUILD 2 ADDITIONS (SPEC_scenicplus_build2.md; config/build2.env; slurm/pairing.sbatch)
+---------------------------------------------------------------------------------
+All optional; without them the script behaves exactly as in build 1.
+  --pin PATH=SHA256 / --require-pins   sha256 every input before anything is read (S1)
+  --rna-latent-h5ad / --atac-latent-h5ad
+                                       embeddings from separate files, joined to the
+                                       counts by EXACT cell name (S1)
+  --group-key-atac, --obs-tsv-id-col, --obs-tsv-exact
+                                       ATAC label from its own table and column, keyed
+                                       by exactly the ATAC cell names (S2)
+  --rna-qc-key / --rna-qc-pass         explicit RNA QC filter; STOP if a non-pass cell
+                                       carries a label (S2)
+  --expect-groups / --expect-metacells gate G4: exit 3 unless the plan reproduces the
+                                       approved arithmetic (checked in --dry-run too)
+  --membership-dir, --donor-key-rna / --donor-key-atac, --selfcheck-per-group
+                                       membership map + donor composition, then an
+                                       exact re-aggregation self-check against the
+                                       written --out (S4); nonzero exit on mismatch
+  --group-flags                        per-group flag columns (Granja agreement) joined
+                                       beside the diagnostics; never a filter (S2)
+The paired object's obs column is always named --group-key (the RNA key).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -56,6 +79,14 @@ from scipy import sparse
 
 def _log(m):
     print(f"[aggregate_atac] {m}", flush=True)
+
+
+def _sha256(path, block=1 << 24):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(block), b""):
+            h.update(b)
+    return h.hexdigest()
 
 
 def l2_normalize(Z):
@@ -105,6 +136,143 @@ def aggregate_sparse(X, member_idx):
     A = sparse.csr_matrix((vals, (rows, cols)), shape=(n_mc, X.shape[0]),
                           dtype=np.float32)
     return np.asarray((A @ X).todense(), dtype=np.float32)
+
+
+def write_membership(args, plan, anchors_by_group, rna, atac, X_rna, X_atac,
+                     names):
+    """S4: persist which cells make up each metacell, keyed by cell NAME, then
+    re-aggregate a random sample of metacells FROM THE WRITTEN FILES and require
+    exact equality with the rows of the written paired object.
+
+    membership_{rna,atac}.tsv.gz : metacell, group, cell, donor|sample, is_anchor
+        one row per (metacell, member cell). is_anchor marks the member that IS
+        the metacell's maximin anchor (the anchor is one cell of ONE modality, so
+        every metacell has exactly one is_anchor row across the two files).
+    metacell_donor_composition_{rna,atac}.tsv : per-metacell member counts by
+        donor (RNA) / sample (ATAC) -- descriptive, no filtering.
+    The self-check uses its own generator (seed + 1), so it cannot perturb the
+    pairing, which is complete before this runs.
+    """
+    import anndata
+    import h5py
+    import pandas as pd
+
+    d = args.membership_dir
+    d.mkdir(parents=True, exist_ok=True)
+    files = {"rna": d / "membership_rna.tsv.gz", "atac": d / "membership_atac.tsv.gz",
+             "comp_rna": d / "metacell_donor_composition_rna.tsv",
+             "comp_atac": d / "metacell_donor_composition_atac.tsv"}
+    for f in files.values():
+        if f.exists():
+            sys.exit(f"ERROR: {f} exists; refusing to overwrite")
+    dcol = {"rna": "donor", "atac": "sample"}
+    cells = {"rna": np.asarray(rna.obs_names.astype(str)),
+             "atac": np.asarray(atac.obs_names.astype(str))}
+    donors = {}
+    for mod, ad_, key in (("rna", rna, args.donor_key_rna),
+                          ("atac", atac, args.donor_key_atac)):
+        donors[mod] = (ad_.obs[key].astype(str).to_numpy() if key
+                       else np.full(ad_.n_obs, "NA", dtype=object))
+
+    frames = {"rna": [], "atac": []}
+    row0 = 0
+    for g, ir, ia, mem_r, mem_a in plan:
+        n = mem_r.shape[0]
+        mc = np.asarray(names[row0:row0 + n], dtype=object)
+        if not all(x.rsplit("_mc", 1)[0] == g for x in mc):
+            sys.exit(f"ERROR: metacell names out of step with the plan at group {g!r}")
+        anc = anchors_by_group[g]
+        nr = len(ir)
+        anc_glob = {"rna": np.where(anc < nr, ir[np.minimum(anc, nr - 1)], -1),
+                    "atac": np.where(anc >= nr, ia[np.maximum(anc - nr, 0)], -1)}
+        for mod, idx, mem in (("rna", ir, mem_r), ("atac", ia, mem_a)):
+            glob = idx[mem]                                  # (n, k) global rows
+            k = glob.shape[1]
+            frames[mod].append(pd.DataFrame({
+                "metacell": np.repeat(mc, k), "group": g,
+                "cell": cells[mod][glob.ravel()],
+                dcol[mod]: donors[mod][glob.ravel()],
+                "is_anchor": (glob == anc_glob[mod][:, None]).ravel()}))
+        row0 += n
+    if row0 != len(names):
+        sys.exit(f"ERROR: plan covers {row0} metacells, names list has {len(names)}")
+
+    out = {"files": {}, "donor_key_rna": args.donor_key_rna,
+           "donor_key_atac": args.donor_key_atac}
+    for mod in ("rna", "atac"):
+        m = pd.concat(frames[mod], ignore_index=True)
+        m.to_csv(files[mod], sep="\t", index=False, compression="gzip")
+        comp = (m.groupby(["metacell", dcol[mod]]).size()
+                 .unstack(fill_value=0).reindex(names))
+        tot = comp.sum(1)
+        top = comp.idxmax(1)
+        comp.insert(0, "top_fraction", (comp.max(1) / tot).round(6))
+        comp.insert(0, f"top_{dcol[mod]}", top)
+        comp.insert(0, f"n_{dcol[mod]}s", (comp.iloc[:, 2:] > 0).sum(1))
+        comp.insert(0, "n_cells", tot)
+        comp.insert(0, "group", [x.rsplit("_mc", 1)[0] for x in comp.index])
+        comp.index.name = "metacell"
+        comp.to_csv(files[f"comp_{mod}"], sep="\t")
+        for key in (mod, f"comp_{mod}"):
+            out["files"][files[key].name] = {"sha256": _sha256(files[key]),
+                                             "bytes": files[key].stat().st_size}
+        out["files"][files[mod].name]["rows"] = int(len(m))
+        del m
+    n_anchor = (sum(int(f["is_anchor"].sum()) for f in frames["rna"])
+                + sum(int(f["is_anchor"].sum()) for f in frames["atac"]))
+    out["anchor_rows_total"] = n_anchor
+    del frames
+
+    # -- self-check from the files ON DISK -------------------------------------
+    rng = np.random.default_rng(args.seed + 1)
+    back = {mod: pd.read_csv(files[mod], sep="\t", dtype={"cell": str, "metacell": str})
+            for mod in ("rna", "atac")}
+    pos = {mod: pd.Index(cells[mod]) for mod in ("rna", "atac")}
+    X = {"rna": X_rna, "atac": X_atac}
+    mod_key = {"rna": "scRNA", "atac": "scATAC"}
+    checked, mismatches = 0, []
+    with h5py.File(args.out, "r") as f:
+        for mod in ("rna", "atac"):
+            obs = anndata.experimental.read_elem(f[f"mod/{mod_key[mod]}/obs"])
+            if list(obs.index.astype(str)) != list(names):
+                sys.exit(f"ERROR: obs names of {mod_key[mod]} in {args.out} differ "
+                         "from the planned metacell names")
+        row_of = {x: i for i, x in enumerate(names)}
+        bymc = {mod: back[mod].groupby("metacell", sort=False)["cell"].apply(list)
+                for mod in ("rna", "atac")}
+        for g, ir, ia, mem_r, _ in plan:
+            n = mem_r.shape[0]
+            g_mcs = [x for x in names if x.rsplit("_mc", 1)[0] == g]
+            pick = sorted(rng.choice(len(g_mcs), size=min(args.selfcheck_per_group, n),
+                                     replace=False).tolist())
+            rows = [row_of[g_mcs[i]] for i in pick]
+            for mod, idx in (("rna", ir), ("atac", ia)):
+                mem = []
+                for i in pick:
+                    glob = pos[mod].get_indexer(bymc[mod][g_mcs[i]])
+                    if (glob < 0).any():
+                        sys.exit(f"ERROR: membership names a cell absent from {mod}")
+                    loc = np.searchsorted(idx, glob)
+                    if not (idx[np.minimum(loc, len(idx) - 1)] == glob).all():
+                        sys.exit(f"ERROR: membership puts a cell outside group {g!r}")
+                    mem.append(loc)
+                mem = np.vstack(mem)
+                again = aggregate_sparse(X[mod][idx], mem)
+                stored = np.asarray(f[f"mod/{mod_key[mod]}/X"][sorted(rows)],
+                                    dtype=np.float32)
+                order = np.argsort(np.argsort(rows))       # rows were sorted for h5py
+                stored = stored[order]
+                checked += len(rows)
+                if not np.array_equal(again, stored):
+                    mismatches.append({"group": g, "modality": mod,
+                                       "max_abs_diff": float(np.abs(again - stored).max())})
+    out["selfcheck"] = {"pass": not mismatches, "metacell_rows_checked": checked,
+                        "per_group": args.selfcheck_per_group, "seed": args.seed + 1,
+                        "mismatches": mismatches}
+    _log(f"S4 self-check: {'PASS' if not mismatches else 'FAIL'} -- {checked} "
+         f"metacell-rows re-aggregated from the membership files, "
+         f"{len(mismatches)} mismatching")
+    return out
 
 
 def main():
@@ -158,6 +326,55 @@ def main():
                          "this on a login node before submitting.")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--diagnostics", type=Path, default=None)
+
+    # -- build 2 (SPEC_scenicplus_build2 S1, S2, S3/G4, S4) -------------------
+    b2 = ap.add_argument_group("build-2 inputs, gates and records")
+    b2.add_argument("--pin", action="append", default=[], metavar="PATH=SHA256",
+                    help="sha256 this file BEFORE anything is read and stop on a "
+                         "mismatch. Repeatable.")
+    b2.add_argument("--require-pins", action="store_true",
+                    help="stop unless every input file (--rna, --atac, latent "
+                         "h5ads, --obs-tsv, --obs-tsv-rna, --group-flags) is pinned")
+    b2.add_argument("--rna-latent-h5ad", type=Path, default=None,
+                    help="h5ad whose obsm[--latent-key] is the RNA embedding; joined "
+                         "to --rna by EXACT cell name (same set, no duplicates)")
+    b2.add_argument("--atac-latent-h5ad", type=Path, default=None,
+                    help="same, for --atac")
+    b2.add_argument("--obs-tsv-id-col", default=None,
+                    help="column of --obs-tsv holding the ATAC cell name "
+                         "(default: the first column)")
+    b2.add_argument("--obs-tsv-exact", action="store_true",
+                    help="require the --obs-tsv cell names to be EXACTLY the ATAC "
+                         "obs_names (no extra, no missing, no duplicate rows)")
+    b2.add_argument("--group-key-atac", default=None,
+                    help="ATAC obs column holding the group label (default: "
+                         "--group-key). The paired object's obs column is always "
+                         "named --group-key.")
+    b2.add_argument("--rna-qc-key", default=None,
+                    help="RNA obs column of a QC call; only cells equal to "
+                         "--rna-qc-pass are grouped (explicit filter), and the run "
+                         "STOPS if any other cell carries a --group-key label")
+    b2.add_argument("--rna-qc-pass", default=None)
+    b2.add_argument("--donor-key-rna", default=None,
+                    help="RNA obs column recorded per cell in the membership map "
+                         "and donor composition (descriptive; never a filter)")
+    b2.add_argument("--donor-key-atac", default=None, help="same, for ATAC")
+    b2.add_argument("--membership-dir", type=Path, default=None,
+                    help="write membership_{rna,atac}.tsv.gz and "
+                         "metacell_donor_composition_{rna,atac}.tsv here, then "
+                         "re-aggregate --selfcheck-per-group random metacells per "
+                         "group FROM THOSE FILES and require exact equality with "
+                         "the rows of the written --out")
+    b2.add_argument("--selfcheck-per-group", type=int, default=3)
+    b2.add_argument("--group-flags", type=Path, default=None,
+                    help="TSV keyed by its first column = group label; its other "
+                         "columns are added to the diagnostics CSV as flags "
+                         "(prefixed by --group-flags-prefix). Never a filter.")
+    b2.add_argument("--group-flags-prefix", default="granja_")
+    b2.add_argument("--expect-groups", type=int, default=None,
+                    help="gate: stop (exit 3) unless exactly this many groups are kept")
+    b2.add_argument("--expect-metacells", type=int, default=None,
+                    help="gate: stop (exit 3) unless exactly this many metacells are planned")
     args = ap.parse_args()
 
     # -- validate paths BEFORE importing or reading anything -----------------
@@ -165,8 +382,12 @@ def main():
     # otherwise surfaces as an h5py traceback 20 frames deep. Catch it here and
     # name the likely cause.
     bad = []
-    for flag, p in (("--rna", args.rna), ("--atac", args.atac),
-                    ("--obs-tsv", args.obs_tsv), ("--obs-tsv-rna", args.obs_tsv_rna)):
+    inputs = (("--rna", args.rna), ("--atac", args.atac),
+              ("--obs-tsv", args.obs_tsv), ("--obs-tsv-rna", args.obs_tsv_rna),
+              ("--rna-latent-h5ad", args.rna_latent_h5ad),
+              ("--atac-latent-h5ad", args.atac_latent_h5ad),
+              ("--group-flags", args.group_flags))
+    for flag, p in inputs:
         if p is None:
             continue
         if not p.exists():
@@ -182,6 +403,31 @@ def main():
         sys.exit("ERROR: input file(s) not found:\n" + "\n".join(bad) +
                  "\n\nNothing was read. Fix the paths and re-run; --dry-run is "
                  "free.")
+
+    # -- sha256 pins, BEFORE any read (build 2, S1) ---------------------------
+    pins = {}
+    for spec in args.pin:
+        path, sep, want = spec.rpartition("=")
+        if not sep or len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
+            sys.exit(f"ERROR: --pin wants PATH=<64 hex sha256>, got {spec!r}")
+        pins[Path(path).resolve()] = want
+    used = {Path(p).resolve(): f for f, p in inputs if p is not None}
+    if args.require_pins:
+        unpinned = [f"{used[p]} {p}" for p in used if p not in pins]
+        if unpinned:
+            sys.exit("ERROR: --require-pins: unpinned input(s):\n  " + "\n  ".join(unpinned))
+    stray = [str(p) for p in pins if p not in used]
+    if stray:
+        sys.exit("ERROR: --pin names file(s) that are not inputs of this run:\n  "
+                 + "\n  ".join(stray))
+    input_sha256 = {}
+    for p, want in pins.items():
+        got = _sha256(p)
+        if got != want:
+            sys.exit(f"ERROR: sha256 MISMATCH {p}\n  got    {got}\n  pinned {want}\n"
+                     "Nothing was read.")
+        input_sha256[str(p)] = got
+        _log(f"sha256 OK {got[:16]} {p}")
 
     import anndata
     import mudata
@@ -205,9 +451,32 @@ def main():
             sys.exit(f"ERROR: --obs-tsv{'-rna' if nm == 'RNA' else ''} "
                      f"{tsv} does not exist")
         _log(f"merging {nm} metadata from {tsv}")
-        side = pd.read_csv(tsv, sep=None, engine="python", index_col=0,
-                           dtype=str)
+        if nm == "ATAC" and args.obs_tsv_id_col:
+            side = pd.read_csv(tsv, sep="\t", dtype=str)
+            if args.obs_tsv_id_col not in side.columns:
+                sys.exit(f"ERROR: --obs-tsv-id-col {args.obs_tsv_id_col!r} not in "
+                         f"{tsv.name} (columns: {list(side.columns)})")
+            side = side.set_index(args.obs_tsv_id_col)
+        else:
+            side = pd.read_csv(tsv, sep=None, engine="python", index_col=0,
+                               dtype=str)
         side.index = side.index.astype(str)
+        if nm == "ATAC" and args.obs_tsv_exact:
+            # Build 2 (S2): the label table must be keyed by EXACTLY the ATAC cell
+            # names -- no extra, no missing, no duplicated rows.
+            if not side.index.is_unique:
+                sys.exit(f"ERROR: {tsv.name}: {int(side.index.duplicated().sum()):,} "
+                         "duplicated cell names")
+            extra = side.index.difference(ad_.obs_names)
+            if len(extra) or len(side) != ad_.n_obs:
+                sys.exit(f"ERROR: {tsv.name} is not keyed by exactly the ATAC "
+                         f"cells: {len(side):,} rows vs {ad_.n_obs:,} cells, "
+                         f"{len(extra):,} names not in atac obs_names "
+                         f"(e.g. {list(extra[:3])})")
+            gk = args.group_key_atac or args.group_key
+            if gk in side.columns and gk in ad_.obs.columns:
+                sys.exit(f"ERROR: ATAC group key {gk!r} is in BOTH the atac obs and "
+                         f"{tsv.name}; refusing to guess which one is meant")
         shared = ad_.obs_names.intersection(side.index)
         if len(shared) == 0:
             sys.exit(
@@ -229,12 +498,56 @@ def main():
         _log(f"  merged {len(new)} column(s) for all {ad_.n_obs:,} {nm} cells: "
              f"{new[:8]}{' ...' if len(new) > 8 else ''}")
 
-    for nm, ad_, in (("RNA", rna), ("ATAC", atac)):
+    # -- separate embedding files, joined by EXACT cell name (build 2, S1) ----
+    latent_source = {"RNA": f"{args.rna}:obsm[{args.latent_key}]",
+                     "ATAC": f"{args.atac}:obsm[{args.latent_key}]"}
+    for nm, ad_, lp in (("RNA", rna, args.rna_latent_h5ad),
+                        ("ATAC", atac, args.atac_latent_h5ad)):
+        if lp is None:
+            continue
+        if args.latent_key in ad_.obsm:
+            sys.exit(f"ERROR: {nm} counts already carry obsm['{args.latent_key}'] "
+                     f"AND --{nm.lower()}-latent-h5ad was given; refusing to guess "
+                     "which embedding is meant")
+        _log(f"reading {nm} embedding from {lp}")
+        lat = anndata.read_h5ad(lp)
+        if args.latent_key not in lat.obsm:
+            sys.exit(f"ERROR: '{args.latent_key}' not in {lp}.obsm "
+                     f"(have: {list(lat.obsm.keys())})")
+        ln = pd.Index(lat.obs_names.astype(str))
+        cn = pd.Index(ad_.obs_names.astype(str))
+        if not ln.is_unique or not cn.is_unique:
+            sys.exit(f"ERROR: duplicated {nm} cell names (embedding unique: "
+                     f"{ln.is_unique}, counts unique: {cn.is_unique})")
+        n_miss = int((~cn.isin(ln)).sum())
+        n_extra = int((~ln.isin(cn)).sum())
+        if n_miss or n_extra or len(ln) != len(cn):
+            sys.exit(f"ERROR: {nm} embedding and counts are not the same cells: "
+                     f"{len(cn):,} counts cells, {len(ln):,} embedding cells, "
+                     f"{n_miss:,} counts cells absent from the embedding, "
+                     f"{n_extra:,} embedding cells absent from the counts")
+        order = ln.get_indexer(cn)
+        same_order = bool((order == np.arange(len(order))).all())
+        ad_.obsm[args.latent_key] = np.asarray(lat.obsm[args.latent_key])[order]
+        latent_source[nm] = f"{lp}:obsm[{args.latent_key}]"
+        _log(f"  {nm}: {len(cn):,} cells joined by exact name "
+             f"(order already identical: {same_order}); "
+             f"embedding dim {ad_.obsm[args.latent_key].shape[1]}")
+        del lat
+
+    gk_rna = args.group_key
+    gk_atac = args.group_key_atac or args.group_key
+    for nm, ad_, gk in (("RNA", rna, gk_rna), ("ATAC", atac, gk_atac)):
         if args.latent_key not in ad_.obsm:
             sys.exit(f"ERROR: '{args.latent_key}' not in {nm}.obsm "
                      f"(have: {list(ad_.obsm.keys())})")
-        if args.group_key not in ad_.obs.columns:
-            sys.exit(f"ERROR: '{args.group_key}' not in {nm}.obs")
+        if gk not in ad_.obs.columns:
+            sys.exit(f"ERROR: '{gk}' not in {nm}.obs")
+    for nm, ad_, dk in (("RNA", rna, args.donor_key_rna),
+                        ("ATAC", atac, args.donor_key_atac)):
+        if dk is not None and dk not in ad_.obs.columns:
+            sys.exit(f"ERROR: donor key '{dk}' not in {nm}.obs "
+                     f"(have: {list(ad_.obs.columns)[:20]})")
 
     Zr = l2_normalize(np.asarray(rna.obsm[args.latent_key], dtype=np.float32))
     Za = l2_normalize(np.asarray(atac.obsm[args.latent_key], dtype=np.float32))
@@ -283,21 +596,48 @@ def main():
     MISSING = {"nan", "NaN", "NA", "None", "none", "null", "", "unassigned",
                "Unassigned", "unknown", "Unknown", "NULL", "<NA>"}
 
-    def _labels(adata, nm):
-        s = adata.obs[args.group_key]
+    def _labels(adata, nm, key):
+        s = adata.obs[key]
         arr = s.astype(str).str.strip().to_numpy()
         bad = np.isin(arr, list(MISSING)) | s.isna().to_numpy()
         if bad.any():
             _log(f"{nm}: {bad.sum():,} of {len(arr):,} cells have no "
-                 f"'{args.group_key}' label -- EXCLUDED "
+                 f"'{key}' label -- EXCLUDED "
                  f"(values seen: {sorted(set(arr[bad]))[:5]})")
             arr = arr.copy()
             arr[bad] = "\x00UNLABELLED"          # cannot collide with a real label
         return arr, int(bad.sum())
 
-    gr, n_bad_r = _labels(rna, "RNA")
-    ga, n_bad_a = _labels(atac, "ATAC")
+    gr, n_bad_r = _labels(rna, "RNA", gk_rna)
+    ga, n_bad_a = _labels(atac, "ATAC", gk_atac)
     UNL = "\x00UNLABELLED"
+
+    # -- explicit RNA QC filter (build 2, S2) ----------------------------------
+    # Only --rna-qc-pass cells are grouped. A non-pass cell carrying a label means
+    # the label source and the QC call disagree about which cells exist: STOP.
+    qc_record = None
+    if args.rna_qc_key is not None:
+        if args.rna_qc_pass is None:
+            sys.exit("ERROR: --rna-qc-key needs --rna-qc-pass")
+        if args.rna_qc_key not in rna.obs.columns:
+            sys.exit(f"ERROR: --rna-qc-key '{args.rna_qc_key}' not in RNA.obs")
+        qc = rna.obs[args.rna_qc_key].astype(str).str.strip().to_numpy()
+        not_pass = qc != args.rna_qc_pass
+        labelled_fail = int((not_pass & (gr != UNL)).sum())
+        vc = {str(k): int(v) for k, v in
+              rna.obs[args.rna_qc_key].astype(str).value_counts(dropna=False).items()}
+        _log(f"RNA {args.rna_qc_key}: {vc}")
+        if labelled_fail:
+            sys.exit(f"ERROR: {labelled_fail:,} RNA cells with {args.rna_qc_key} != "
+                     f"{args.rna_qc_pass!r} carry a '{gk_rna}' label. STOP (S2): the "
+                     "label source and the QC call disagree.")
+        gr = gr.copy()
+        gr[not_pass] = UNL
+        qc_record = {"key": args.rna_qc_key, "pass": args.rna_qc_pass,
+                     "counts": vc, "n_excluded": int(not_pass.sum()),
+                     "n_excluded_with_label": 0}
+        _log(f"RNA QC filter: {int(not_pass.sum()):,} non-{args.rna_qc_pass} cells "
+             f"excluded (none carried a label)")
     groups = sorted((set(gr) & set(ga)) - {UNL})
     only_r = sorted(set(gr) - set(ga) - {UNL})
     only_a = sorted(set(ga) - set(gr) - {UNL})
@@ -318,6 +658,7 @@ def main():
     # Memberships are tiny: 25k metacells x k x 8 bytes ~ 20 MB.
     # ---------------------------------------------------------------------
     plan, names, diags, dropped = [], [], {}, []
+    anchors_by_group = {}
     for g in groups:
         ir = np.flatnonzero(gr == g)
         ia = np.flatnonzero(ga == g)
@@ -341,6 +682,7 @@ def main():
         mem_a = knn_rows(A, Za_g, min(k_a, len(ia)))
 
         plan.append((g, ir, ia, mem_r, mem_a))
+        anchors_by_group[g] = anchors          # rows of vstack([Zr_g, Za_g]) (S4 is_anchor)
         names += [f"{g}_mc{i}" for i in range(A.shape[0])]
 
         d_r = 1.0 - (A * Zr_g[mem_r[:, 0]]).sum(1)
@@ -366,6 +708,16 @@ def main():
     # PHASE 2 -- allocate once, fill in place.
     # ---------------------------------------------------------------------
     n_mc_total = sum(p[3].shape[0] for p in plan)
+    # -- G4 gate (build 2, S3/S10): the plan must reproduce the approved arithmetic
+    if args.expect_groups is not None or args.expect_metacells is not None:
+        ok_g = args.expect_groups is None or len(plan) == args.expect_groups
+        ok_m = args.expect_metacells is None or n_mc_total == args.expect_metacells
+        print(f"GATE G4 {'PASS' if (ok_g and ok_m) else 'FAIL'}: groups kept "
+              f"{len(plan)} (expected {args.expect_groups}), metacells "
+              f"{n_mc_total:,} (expected {args.expect_metacells}); dropped "
+              f"{[d['group'] for d in dropped]}", flush=True)
+        if not (ok_g and ok_m):
+            sys.exit(3)
     gb = n_mc_total * (X_rna.shape[1] + X_atac.shape[1]) * 4 / 1024**3
     _log(f"allocating {n_mc_total:,} x {X_rna.shape[1]:,} (RNA) and "
          f"{n_mc_total:,} x {X_atac.shape[1]:,} (ATAC) float32 = {gb:.1f} GB")
@@ -439,29 +791,66 @@ def main():
             "calibrated significance, and judge support using "
             "independent_metacell_equiv in the diagnostics rather than "
             "n_metacells.")}
+    md.uns["glue_pairing"].update({
+        "group_key_rna": gk_rna, "group_key_atac": gk_atac,
+        "obs_group_column": args.group_key,
+        "latent_source_rna": latent_source["RNA"],
+        "latent_source_atac": latent_source["ATAC"],
+        "rna_qc_filter": json.dumps(qc_record) if qc_record else "none",
+        "input_sha256": json.dumps(input_sha256)})
+    if args.out.exists():
+        sys.exit(f"ERROR: {args.out} exists; refusing to overwrite")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     md.write_h5mu(str(args.out))
     _log(f"wrote {args.out}: {M_rna.shape[0]} metacells, "
          f"{M_rna.shape[1]} genes x {M_atac.shape[1]} regions")
 
+    # -- S4: persisted membership map + in-job self-check ------------------------
+    membership = None
+    if args.membership_dir is not None:
+        del M_rna, M_atac, md                     # free ~37 GB before the check
+        membership = write_membership(
+            args, plan, anchors_by_group, rna, atac, X_rna, X_atac, names)
+        _log(f"membership: {membership}")
+
     if args.diagnostics:
         stem = str(args.diagnostics)
         payload = {"params": {k: (str(v) if isinstance(v, Path) else v)
                               for k, v in vars(args).items()},
-                   "n_metacells_total": int(M_rna.shape[0]),
+                   "n_metacells_total": int(n_mc_total),
                    "groups_used": list(diags.keys()),
                    "groups_dropped": dropped,
                    "groups_rna_only": only_r, "groups_atac_only": only_a,
-                   "per_group": diags}
+                   "per_group": diags,
+                   "group_key_rna": gk_rna, "group_key_atac": gk_atac,
+                   "latent_source": latent_source,
+                   "rna_qc_filter": qc_record,
+                   "input_sha256": input_sha256,
+                   "membership": membership}
         with open(f"{stem}.json", "w") as fh:
             json.dump(payload, fh, indent=2, default=str)
-        pd.DataFrame([{"group": g, **d} for g, d in diags.items()]).to_csv(
-            f"{stem}.csv", index=False)
+        diag_df = pd.DataFrame([{"group": g, **d} for g, d in diags.items()])
+        if args.group_flags is not None:
+            # Flags beside the diagnostics (S2: Granja agreement) -- never a filter.
+            fl = pd.read_csv(args.group_flags, sep="\t", dtype=str)
+            key = fl.columns[0]
+            fl = fl.set_index(key)
+            fl.columns = [args.group_flags_prefix + c for c in fl.columns]
+            missing_flags = sorted(set(diag_df["group"]) - set(fl.index))
+            if missing_flags:
+                _log(f"WARNING: no --group-flags row for {missing_flags}")
+            diag_df = diag_df.join(fl, on="group")
+        diag_df.to_csv(f"{stem}.csv", index=False)
         _log(f"wrote {stem}.json / {stem}.csv")
         for g, d in sorted(diags.items(),
                            key=lambda kv: -kv[1]["median_crossmodal_gap"])[:3]:
             _log(f"largest cross-modal gap: {g!r} "
                  f"median={d['median_crossmodal_gap']:.4f}")
+
+    if membership is not None and not membership["selfcheck"]["pass"]:
+        sys.exit("ERROR: S4 self-check FAILED -- metacells re-aggregated from the "
+                 "membership files differ from the written paired object. Do not use "
+                 f"{args.out}. Details: {membership['selfcheck']}")
 
 
 if __name__ == "__main__":

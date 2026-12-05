@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""
+Gate G6 (SPEC_scenicplus_build2 S10 A): checks on the SCENIC+ dry run, before the real run.
+
+  1. prepare_GEX_ACC is ABSENT from the dry-run DAG (the paired object exists, so
+     snakemake must not plan SCENIC+'s own label-random pairing), and the log shows
+     the dry run actually planned jobs ("Job stats").
+  2. region_set_folder holds EXACTLY the expected BED files and nothing else:
+       <folder>/<DAR family>/   = the 'file' entries of the DAR summary JSON (S6a)
+       <folder>/<topic family>/ = the lines of the topic binarise job's expected_beds.txt (S6b)
+     No other entries at any level (no stray files, hidden files or subfolders), and
+     the DAR count equals --expect-dar.
+  3. The prepare_GEX_ACC inputs named by the config (input_data.cisTopic_obj_fname,
+     input_data.GEX_anndata_fname) are ABSENT -- the guard (RUNBOOK, 'The absent cisTopic
+     object is a safety guard').
+
+Usage
+  python 03_pipeline/check_g6.py --config RUN_DIR/05_scenicplus/config.yaml \\
+      --dryrun-log <snakemake -n output> --dar-summary RUN_DIR/03_dar/DARs_cell_type.summary.json \\
+      --dar-family DARs_cell_type --expect-dar 22 \\
+      --topic-expected RUN_DIR/04_topics/binarize/expected_beds.txt --topic-family Topics_ntop_5000
+Exit 0 = PASS, 1 = FAIL (every failed check listed). Reads only; writes nothing.
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--dryrun-log", type=Path, required=True)
+    ap.add_argument("--dar-summary", type=Path, required=True)
+    ap.add_argument("--dar-family", required=True)
+    ap.add_argument("--expect-dar", type=int, required=True)
+    ap.add_argument("--topic-expected", type=Path, required=True)
+    ap.add_argument("--topic-family", required=True)
+    a = ap.parse_args()
+
+    import yaml
+    cfg = yaml.safe_load(a.config.read_text())
+    inp = cfg.get("input_data", {})
+    fails, lines = [], []
+
+    def rec(ok, msg):
+        lines.append(f"  [{'PASS' if ok else 'FAIL'}] {msg}")
+        if not ok:
+            fails.append(msg)
+
+    # 1. DAG
+    log = a.dryrun_log.read_text(errors="replace") if a.dryrun_log.exists() else ""
+    rec(bool(log), f"dry-run log present: {a.dryrun_log}")
+    rec("Job stats" in log, "dry run planned jobs ('Job stats' in the log)")
+    rec("prepare_GEX_ACC" not in log, "prepare_GEX_ACC absent from the dry-run DAG")
+
+    # 2. region_set_folder contents
+    rsf = Path(inp.get("region_set_folder", ""))
+    rec(rsf.is_dir(), f"region_set_folder is a directory: {rsf}")
+    dar_expected = topic_expected = None
+    if a.dar_summary.exists():
+        dar_expected = sorted(x["file"] for x in json.loads(a.dar_summary.read_text())["sets"])
+        rec(len(dar_expected) == a.expect_dar,
+            f"DAR summary lists {len(dar_expected)} sets (expected {a.expect_dar})")
+    else:
+        rec(False, f"DAR summary missing: {a.dar_summary}")
+    if a.topic_expected.exists():
+        topic_expected = sorted(x.strip() for x in a.topic_expected.read_text().splitlines() if x.strip())
+        rec(len(topic_expected) > 0 and all(x.endswith(".bed") and "/" not in x for x in topic_expected),
+            f"topic expected list: {len(topic_expected)} bare .bed names")
+    else:
+        rec(False, f"topic expected list missing: {a.topic_expected}")
+    if rsf.is_dir():
+        top = sorted(os.listdir(rsf))
+        want_top = sorted([a.dar_family, a.topic_family])
+        rec(top == want_top, f"top level holds exactly {want_top} (found {top})")
+        for fam, exp in ((a.dar_family, dar_expected), (a.topic_family, topic_expected)):
+            d = rsf / fam
+            if not d.is_dir():
+                rec(False, f"{fam}/ is not a directory")
+                continue
+            got = sorted(os.listdir(d))
+            subdirs = [x for x in got if (d / x).is_dir()]
+            rec(not subdirs, f"{fam}/ has no subfolders (found {subdirs})")
+            if exp is not None:
+                extra, missing = sorted(set(got) - set(exp)), sorted(set(exp) - set(got))
+                rec(not extra and not missing,
+                    f"{fam}/ = exactly the {len(exp)} expected BEDs "
+                    f"(extra {extra[:5]}, missing {missing[:5]})")
+            empty = [x for x in got if x.endswith(".bed") and (d / x).stat().st_size == 0]
+            rec(not empty, f"{fam}/ has no empty BED (found {empty[:5]})")
+
+    # 3. guard paths
+    for k in ("cisTopic_obj_fname", "GEX_anndata_fname"):
+        v = inp.get(k)
+        rec(bool(v) and not os.path.exists(v), f"guard input_data.{k} absent: {v}")
+
+    print("GATE G6 " + ("PASS" if not fails else "FAIL"))
+    print("\n".join(lines))
+    sys.exit(0 if not fails else 1)
+
+
+if __name__ == "__main__":
+    main()

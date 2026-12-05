@@ -108,6 +108,26 @@ def main():
     ap.add_argument("--family", default="DARs_cell_type")
     ap.add_argument("--write", action="store_true",
                     help="rewrite the BEDs at --min-log2fc")
+    # -- build 2 (SPEC_scenicplus_build2 S6a) ----------------------------------
+    ap.add_argument("--require-full", action="store_true",
+                    help="with --top-n N --write: write NOTHING (exit 4) unless every "
+                         "group has >= N FDR-passing regions (S6a conditional write)")
+    ap.add_argument("--require-positive", action="store_true",
+                    help="with --top-n N --write: write NOTHING (exit 4) if any region "
+                         "that would be written has log2FC <= 0 (build-2 decision B4)")
+    ap.add_argument("--expect-groups", type=int, default=None,
+                    help="refuse to write (exit 4) unless the stats hold exactly this "
+                         "many groups")
+    ap.add_argument("--summary-out", type=Path, default=None,
+                    help="where the summary JSON goes (default: <out-dir>/"
+                         "<family>.summary.json). Build 2 keeps it OUT of "
+                         "region_set_folder.")
+    ap.add_argument("--independence-from", type=Path, default=None,
+                    help="region_sets_from_metacells.py summary JSON; its per-group "
+                         "n_independent is copied into this summary")
+    ap.add_argument("--provisional-below", type=int, default=None,
+                    help="label groups with fewer independent metacells than this "
+                         "'provisional' (needs --independence-from)")
     args = ap.parse_args()
 
     if not args.stats.exists():
@@ -169,6 +189,12 @@ def main():
                  for i in np.flatnonzero(n_avail < args.top_n[0])]
         for g, n in short[:8]:
             print(f"    SHORT {g:<26}{n:>8,} FDR-passing regions")
+        # Report (not a gate): FDR-passing regions with log2FC > 0 per group, since a
+        # two-sided test also passes depleted regions.
+        npos = (sig & (eff > 0)).sum(1)
+        print(f"  FDR-passing with log2FC > 0, per group (min {int(npos.min()):,}):")
+        for i in np.argsort(npos)[:5]:
+            print(f"    {groups[i]:<26}{int(npos[i]):>8,} of {int(n_avail[i]):,}")
 
         if not args.write:
             print()
@@ -178,6 +204,34 @@ def main():
             return
         if args.out_dir is None:
             sys.exit("ERROR: --write needs --out-dir")
+        if args.expect_groups is not None and n_grp != args.expect_groups:
+            print(f"  NOT WRITTEN: {n_grp} groups in the stats, expected "
+                  f"{args.expect_groups} -> back to Ted")
+            sys.exit(4)
+        if args.require_full and short:
+            print(f"  NOT WRITTEN (--require-full): {len(short)} group(s) have fewer "
+                  f"than {args.top_n[0]:,} FDR-passing regions:")
+            for g, n in short:
+                print(f"    SHORT {g:<26}{n:>8,}")
+            print("  -> back to Ted with the sweep above (S6a).")
+            sys.exit(4)
+        if args.require_positive:
+            # the exact selection _write_beds makes, checked before anything is written
+            nonpos = []
+            for i in range(n_grp):
+                idx = np.flatnonzero(sig[i])
+                if idx.size > args.top_n[0]:
+                    idx = idx[np.argsort(-eff[i][idx])[:args.top_n[0]]]
+                k = int((eff[i][idx] <= 0).sum())
+                if k:
+                    nonpos.append((groups[i], k))
+            if nonpos:
+                print(f"  NOT WRITTEN (--require-positive): {len(nonpos)} group(s) would "
+                      f"include regions with log2FC <= 0:")
+                for g, k in nonpos:
+                    print(f"    NONPOS {g:<26}{k:>8,}")
+                print("  -> back to Ted (decision B4).")
+                sys.exit(4)
         _write_beds(args, groups, eff, sig, chrom, start, end)
         return
 
@@ -401,6 +455,14 @@ def _write_beds(args, groups, eff, sig, chrom, start, end):
         print(f"\n  removed {len(stale)} BED(s) from the previous threshold")
 
     print()
+    indep = {}
+    if args.independence_from is not None:
+        _src = json.loads(args.independence_from.read_text())
+        indep = {x["group"]: int(x["n_independent"]) for x in _src.get("sets", [])
+                 if "n_independent" in x}
+        missing = [g for g in groups if g not in indep]
+        if missing:
+            sys.exit(f"ERROR: --independence-from lacks groups {missing}")
     summary = []
     for i, g in enumerate(groups):
         if args.top_n is not None:
@@ -422,13 +484,26 @@ def _write_beds(args, groups, eff, sig, chrom, start, end):
             for j in idx:
                 fh.write(f"{chrom[j]}\t{start[j]}\t{end[j]}\t"
                          f"{safe}_{j}\t{eff[i][j]:.4f}\t.\n")
-        summary.append(dict(group=g, file=path.name, n_regions=int(idx.size),
-                            capped=bool(capped)))
+        rec = dict(group=g, file=path.name, n_regions=int(idx.size),
+                   capped=bool(capped),
+                   n_fdr_passing=int(sig[i].sum()),
+                   n_nonpositive_log2fc=int((eff[i][idx] <= 0).sum()))
+        if indep:
+            rec["n_independent"] = indep[g]
+            if args.provisional_below is not None:
+                rec["provisional"] = bool(indep[g] < args.provisional_below)
+        summary.append(rec)
         print(f"  {g:<26} {idx.size:>7,} regions"
-              + ("  (capped)" if capped else ""))
+              + ("  (capped)" if capped else "")
+              + (f"  [{rec['n_nonpositive_log2fc']} with log2FC<=0]"
+                 if rec["n_nonpositive_log2fc"] else "")
+              + ("  provisional" if rec.get("provisional") else ""))
 
-    (args.out_dir / f"{args.family}.summary.json").write_text(
+    summary_path = args.summary_out or (args.out_dir / f"{args.family}.summary.json")
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(
         json.dumps(dict(source=str(args.stats), min_log2fc=args.min_log2fc,
+                        provisional_below=args.provisional_below,
                         top_n=args.top_n[0] if args.top_n else None,
                         min_usable=args.min_usable,
                         fdr=args.fdr, max_regions=args.max_regions,

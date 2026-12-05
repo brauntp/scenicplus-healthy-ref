@@ -16,6 +16,7 @@
 #     sbatch --partition=... slurm/celltype_rho.sbatch
 #SBATCH --job-name=celltype_rho
 #SBATCH --partition=batch
+#SBATCH --exclude=cnode-07-[5-29],cnode-08-[1-35]
 #SBATCH --cpus-per-task=2
 # 8G. MEASURED: job 10732007 peaked at 4.44 GB (sacct .batch row) against my
 # pre-run estimate of ~2.5 GB -- 1.8x UNDER, because the estimate counted only

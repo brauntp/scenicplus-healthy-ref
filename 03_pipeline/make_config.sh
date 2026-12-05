@@ -70,7 +70,7 @@ case "$REPO_ROOT" in
 esac
 
 TEMPLATE="${REPO_ROOT}/03_pipeline/config.template.yaml"
-OUT="${REPO_ROOT}/03_pipeline/config.yaml"
+OUT=""                                   # build 2: default RUN_DIR/05_scenicplus/config.yaml (set below)
 CHECK_ONLY=0
 FORCE=0
 
@@ -79,7 +79,7 @@ while [ $# -gt 0 ]; do
         --out)        OUT="${2:?--out needs a path}"; shift 2 ;;
         --out=*)      OUT="${1#*=}"; shift ;;
         --check-only) CHECK_ONLY=1; shift ;;
-        --force)      FORCE=1; shift ;;
+        --force)      die "--force is not available in build 2: outputs are never overwritten" ;;
         -h|--help)    sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)            die "unrecognised option: $1" ;;
     esac
@@ -92,24 +92,28 @@ done
 # project. Sourcing rather than re-deriving keeps this in step with the sbatch
 # scripts, which do the same.
 # --------------------------------------------------------------------------- #
-if [ -f "${REPO_ROOT}/setenv.sh" ]; then
-    # shellcheck disable=SC1091
-    . "${REPO_ROOT}/setenv.sh" >/dev/null 2>&1 || true
-else
-    die "setenv.sh not found in ${REPO_ROOT} -- it defines REF, PAIRED, GROUP_KEY"
-fi
-
-: "${GROUP_KEY:?setenv.sh did not define GROUP_KEY}"
-: "${PAIRED:?setenv.sh did not define PAIRED}"
-CISTARGET_DB="${CISTARGET_DB:-${REPO_ROOT}/resources/cistarget_db}"
+# BUILD 2: every value comes from config/build2.env (B2_ENV overrides only for the
+# local fixture tests). setenv.sh is the build-1 record and is not read.
+B2_ENV="${B2_ENV:-${REPO_ROOT}/config/build2.env}"
+[ -f "$B2_ENV" ] || die "config not found: $B2_ENV"
+set -a; . "$B2_ENV"; set +a
+: "${RUN_DIR:?build2.env did not define RUN_DIR}"
+: "${H5MU_GROUP_KEY:?build2.env did not define H5MU_GROUP_KEY}"
+: "${CISTARGET_DB_DIR:?build2.env did not define CISTARGET_DB_DIR}"
+: "${DB_PREFIX:?build2.env did not define DB_PREFIX}"
+GROUP_KEY="$H5MU_GROUP_KEY"
+PAIRED="${RUN_DIR}/${PAIRED_H5MU:?build2.env did not define PAIRED_H5MU}"
+[ -n "$OUT" ] || OUT="${RUN_DIR}/${D_SCPLUS:?}/config.yaml"
+CISTARGET_DB="${CISTARGET_DB_DIR}"
 N_CPU="${N_CPU:-16}"          # matches slurm/scenicplus.sbatch --cpus-per-task
 
 # Derive DB_PREFIX from what is actually on disk rather than hardcoding it: the
 # prefix differs between the SCREEN build and a custom build, and guessing it
 # produces a missing-file error late in the run.
-RANKINGS="$(ls "${CISTARGET_DB}"/*.regions_vs_motifs.rankings.feather 2>/dev/null | head -1 || true)"
+RANKINGS="${CISTARGET_DB}/${DB_PREFIX}.regions_vs_motifs.rankings.feather"
+[ -f "$RANKINGS" ] || die "rankings feather not found: $RANKINGS"
 if [ -n "$RANKINGS" ]; then
-    DB_PREFIX="$(basename "$RANKINGS" .regions_vs_motifs.rankings.feather)"
+    : # DB_PREFIX from build2.env
 else
     DB_PREFIX="hg38_screen_v10_clust"
     log "WARNING: no rankings feather found in ${CISTARGET_DB}"
@@ -125,7 +129,9 @@ fi
 # and adding topics later is a second subdirectory with no config change.
 
 log "substitutions:"
-log "  ABS_PATH          = ${REPO_ROOT}"
+log "  ABS_PATH          = ${RUN_DIR}"
+log "  CTX_DB_DIR        = ${CISTARGET_DB}"
+log "  PAIRED_MUDATA     = ${PAIRED}"
 log "  DB_PREFIX         = ${DB_PREFIX}"
 log "  N_CPU             = ${N_CPU}"
 log "  CELLTYPE_OBS_KEY  = ${GROUP_KEY}"
@@ -133,9 +139,11 @@ log "  CELLTYPE_OBS_KEY  = ${GROUP_KEY}"
 # --------------------------------------------------------------------------- #
 # Substitute. sed with a delimiter that cannot appear in a path.
 # --------------------------------------------------------------------------- #
-RENDERED="$(mktemp)"
+RENDERED="$(mktemp "${TMPDIR:-/tmp}/make_config.XXXXXX")"   # explicit template: BSD mktemp ignores TMPDIR otherwise
 trap 'rm -f "$RENDERED"' EXIT
-sed -e "s|<ABS_PATH>|${REPO_ROOT}|g" \
+sed -e "s|<ABS_PATH>|${RUN_DIR}|g" \
+    -e "s|<CTX_DB_DIR>|${CISTARGET_DB}|g" \
+    -e "s|<PAIRED_MUDATA>|${PAIRED}|g" \
     -e "s|<DB_PREFIX>|${DB_PREFIX}|g" \
     -e "s|<N_CPU>|${N_CPU}|g" \
     -e "s|<CELLTYPE_OBS_KEY>|${GROUP_KEY}|g" \
@@ -158,7 +166,7 @@ fi
 # against the repo root reported a file present that snakemake would then look
 # for somewhere else, which is exactly how the third submission failed.
 SM_WORKDIR="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.abspath(sys.argv[1])))' "$OUT")"
-python3 - "$RENDERED" "$REPO_ROOT" "$PAIRED" "$SM_WORKDIR" <<'PY'
+python3 - "$RENDERED" "$RUN_DIR" "$PAIRED" "$SM_WORKDIR" <<'PY'
 import os, sys
 try:
     import yaml
@@ -298,8 +306,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-if [ -e "$OUT" ] && [ "$FORCE" -eq 0 ]; then
-    die "$OUT exists -- pass --force to overwrite"
+if [ -e "$OUT" ]; then
+    die "$OUT exists -- build 2 never overwrites; move it aside yourself if a re-render is intended"
 fi
 cp "$RENDERED" "$OUT"
 log "wrote ${OUT}"

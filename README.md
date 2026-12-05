@@ -1,5 +1,8 @@
 # SCENIC+ on the GLUE-integrated healthy hematopoietic reference
 
+> **Branch `build2`:** re-run on the GLUE build-2 reference -- read [RUNBOOK_BUILD2.md](RUNBOOK_BUILD2.md) and
+> `config/build2.env` first. Build 1 as run is tag `build1`; the text below describes build 1.
+
 Peak-to-gene regulatory linkage from an **unpaired** scRNA + scATAC reference
 co-embedded with scGLUE, run on SLURM (ARC).
 
