@@ -254,8 +254,22 @@ import os, shutil, sys, yaml
 run, cfgp, dar_family, topic_family = sys.argv[1:5]
 base = yaml.safe_load(open(cfgp))
 src_dar = base["input_data"]["region_set_folder"] + "/" + dar_family
-log_ok = "Building DAG of jobs...\nJob stats:\njob  count\nmotif_enrichment_cistarget 1\n"
-for case in ("ok", "stray_file", "missing_topic_bed", "guard_present", "dag_prepare", "hidden_file"):
+# B13: real dry-run logs carry run_pipeline.sh's pre-flight text, which names prepare_GEX_ACC on
+# purpose (lines below as printed in build-2 dry run 11621800); the ok case must PASS with it.
+preflight = (
+    "ok    prepare_GEX_ACC input absent (intended guard): /x/01_atac/cistopic_obj.pkl\n"
+    "ok    prepare_GEX_ACC input absent (intended guard): /x/00_rna/rna_processed.h5ad\n"
+    "=== [3/5] paired MuData hand-off ===\n"
+    "      output_data.combined_GEX_ACC_mudata makes snakemake treat prepare_GEX_ACC\n"
+    "      as already satisfied, so neither prepare_GEX_ACC branch ever runs.\n"
+    "  prepare_GEX_ACC        : BYPASSED (output pre-satisfied by 02_pair/glue_metacells.py)\n")
+table = ("Job stats:\njob                           count\n--------------------------  -------\n"
+         "all                               1\nmotif_enrichment_cistarget        1\ntotal                             2\n")
+log_ok = preflight + "Building DAG of jobs...\n\nrule motif_enrichment_cistarget:\n    jobid: 1\n\n" + table
+log_prepare = (preflight + "Building DAG of jobs...\n\nrule prepare_GEX_ACC_multiome:\n    jobid: 2\n\n"
+               + table.replace("motif_enrichment_cistarget        1\n",
+                               "motif_enrichment_cistarget        1\nprepare_GEX_ACC_multiome          1\n"))
+for case in ("ok", "stray_file", "missing_topic_bed", "guard_present", "dag_prepare", "hidden_file", "no_jobtable"):
     d = os.path.join(run, "g6", case); rsf = os.path.join(d, "region_sets")
     shutil.copytree(src_dar, os.path.join(rsf, dar_family))
     os.makedirs(os.path.join(rsf, topic_family))
@@ -270,13 +284,14 @@ for case in ("ok", "stray_file", "missing_topic_bed", "guard_present", "dag_prep
     if case == "stray_file": open(os.path.join(rsf, topic_family, "summary.json"), "w").write("{}")
     if case == "missing_topic_bed": open(os.path.join(d, "expected_beds.txt"), "a").write("Topic3.bed\n")
     if case == "guard_present": open(cfg["input_data"]["cisTopic_obj_fname"], "w").write("x")
-    if case == "dag_prepare": log += "prepare_GEX_ACC_multiome 1\n"
+    if case == "dag_prepare": log = log_prepare
+    if case == "no_jobtable": log = preflight
     if case == "hidden_file": open(os.path.join(rsf, ".DS_Store"), "w").write("x")
     yaml.safe_dump(cfg, open(os.path.join(d, "config.yaml"), "w"))
     open(os.path.join(d, "dry.log"), "w").write(log)
 PY
 expect 0 g6_cases_built "$PYM" "$RUN/g6_cases.py" "$RUN" "$CFG" DARs_cell_type Topics_ntop_5000
-for c in ok stray_file missing_topic_bed guard_present dag_prepare hidden_file; do
+for c in ok stray_file missing_topic_bed guard_present dag_prepare hidden_file no_jobtable; do
     want=1; [[ $c == ok ]] && want=0
     expect $want "g6_$c" "$PYM" "$CODE/03_pipeline/check_g6.py" --config "$RUN/g6/$c/config.yaml" --dryrun-log "$RUN/g6/$c/dry.log" \
         --dar-summary "$RUN_DIR/03_dar/DARs_cell_type.summary.json" --dar-family DARs_cell_type --expect-dar 3 \

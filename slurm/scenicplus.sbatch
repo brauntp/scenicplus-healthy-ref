@@ -21,7 +21,9 @@
 #   cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_build2
 #   C=/home/groups/MaxsonLab/braun/analysis/scenicplus-healthy-ref-build2
 #   sbatch --cpus-per-task=2 --mem=16G --time=00:30:00 $C/slurm/scenicplus.sbatch config
-#   sbatch --cpus-per-task=2 --mem=16G --time=00:30:00 $C/slurm/scenicplus.sbatch dryrun
+#   sbatch --cpus-per-task=2 --mem=96G --time=01:00:00 $C/slurm/scenicplus.sbatch dryrun
+#     (96G: run_pipeline.sh runs validate_h5mu.py on the 38 GB paired object even in a dry run;
+#      16G was OOM-killed, job 11621221, B13)
 #   sbatch --cpus-per-task=2 --mem=128G --time=12:00:00 $C/slurm/scenicplus.sbatch ctx
 #   sbatch $C/slurm/scenicplus.sbatch main
 #   sbatch --cpus-per-task=1 $C/slurm/scenicplus.sbatch aucell
