@@ -311,6 +311,12 @@ PY
 expect 0 export_links "$PYM" "$CODE/05_report/export_peak_gene_links.py" --adj "$RUN/adj.tsv" --out-dir "$RUN/links" \
     --genome-annotation "$D/genome_annotation.tsv" --no-bedpe
 expect 0 links_nearest_tss_bruteforce "$PYM" "$CODE/tests/check_core_outputs.py" links "$RUN/links" "$RUN/adj.tsv" "$D/genome_annotation.tsv"
+# B15: the flags scenicplus.sbatch export passes (--min-abs-rho 0 --top-n-per-gene 0) keep every link in 'high'
+expect 0 export_links_unfiltered "$PYM" "$CODE/05_report/export_peak_gene_links.py" --adj "$RUN/adj.tsv" \
+    --out-dir "$RUN/links_unfiltered" --genome-annotation "$D/genome_annotation.tsv" --no-bedpe \
+    --min-abs-rho 0 --top-n-per-gene 0
+expect 0 links_high_equals_full "$PYM" -c "import sys, pandas as pd; a = pd.read_csv(sys.argv[1], sep='\t'); h = pd.read_csv(sys.argv[2], sep='\t'); print(len(a), len(h)); sys.exit(0 if len(a) == len(h) > 0 else 1)" "$RUN/adj.tsv" "$RUN/links_unfiltered/peak_gene_links_high.tsv"
+expect 0 sbatch_export_passes_no_filter grep -q -- "--min-abs-rho 0 --top-n-per-gene 0" "$CODE/slurm/scenicplus.sbatch"
 
 echo "== nothing written into the code copy" | tee -a "$LOG"
 manifest > "$RUN/code_manifest_after.txt"

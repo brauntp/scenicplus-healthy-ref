@@ -109,8 +109,12 @@ if [[ "$STAGE" == export ]]; then
     [[ -f "$ADJ" ]] || b2_die "region_to_gene adjacency missing: $ADJ"
     OUT="$RUN_DIR/$D_REPORT/links"
     mkdir -p "$RUN_DIR/$D_REPORT"; b2_fresh_dir "$OUT"
+    # B15 (Ted 2026-12-08): no filter -- the script's 'high' subset and BEDPE default to
+    # |rho| >= 0.05 + top 20 peaks/gene (build-1 defaults, not approved for build 2). 0 disables
+    # both, so 'high' and the BEDPE carry every link; any filter is a separate later decision.
     python "$B2_CODE/05_report/export_peak_gene_links.py" --adj "$ADJ" --out-dir "$OUT" \
-        --genome-annotation "$WD/genome_annotation.tsv" 2>&1 | tee "$SDIR/export.log"
+        --genome-annotation "$WD/genome_annotation.tsv" \
+        --min-abs-rho 0 --top-n-per-gene 0 2>&1 | tee "$SDIR/export.log"
     b2_finish "${PIPESTATUS[0]}"
 fi
 
