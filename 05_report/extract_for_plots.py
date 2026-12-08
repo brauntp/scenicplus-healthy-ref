@@ -100,7 +100,10 @@ def tf_list(direct: Path, extended: Path) -> list[str]:
     return sorted(tfs)
 
 
-def extract_tf_expression(h5mu: Path, tfs: list[str], block: int) -> pd.DataFrame:
+def extract_tf_expression(h5mu: Path, tfs: list[str], block: int, want_totals: bool = False):
+    """TF columns of mod/scRNA/X, read in row blocks. With want_totals, also the per-metacell row sum over ALL
+    genes, from the same blocks (build 2, B18: scRNA X is the mean of raw counts, so expression must be divided
+    by this total to compare metacells). Returns (tf_df, totals_df or None)."""
     with h5py.File(h5mu, "r") as h5:
         if "mod/scRNA" not in h5:
             raise KeyError(f"{h5mu}: no mod/scRNA (modalities: "
@@ -129,14 +132,22 @@ def extract_tf_expression(h5mu: Path, tfs: list[str], block: int) -> pd.DataFram
             print("     own transcript was filtered out of the RNA matrix)")
 
         out = np.empty((X.shape[0], len(cols_sorted)), dtype=np.float32)
+        tot = np.empty(X.shape[0], dtype=np.float64) if want_totals else None
         for i0 in range(0, X.shape[0], block):
             i1 = min(i0 + block, X.shape[0])
-            out[i0:i1] = X[i0:i1, :][:, cols_sorted]
+            blk = X[i0:i1, :]
+            out[i0:i1] = blk[:, cols_sorted]
+            if want_totals:
+                tot[i0:i1] = blk.sum(axis=1, dtype=np.float64)
         df = pd.DataFrame(out, index=pd.Index(cells, name="metacell"),
                           columns=names_sorted)
     # The group is in the metacell name -- see 02_pair/aggregate_atac_sparse.py:344
-    df.insert(0, "group", [n.rsplit("_mc", 1)[0] for n in df.index])
-    return df
+    groups = [n.rsplit("_mc", 1)[0] for n in df.index]
+    df.insert(0, "group", groups)
+    tdf = None
+    if want_totals:
+        tdf = pd.DataFrame({"group": groups, "rna_total": tot}, index=pd.Index(cells, name="metacell"))
+    return df, tdf
 
 
 def main() -> None:
@@ -154,6 +165,10 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, default=Path("05_report/plot_bundle"))
     ap.add_argument("--block", type=int, default=4000,
                     help="metacell rows per read; peak memory is one block")
+    ap.add_argument("--totals", action="store_true",
+                    help="also write metacell_rna_totals (row sum over all genes, same blocked read)")
+    ap.add_argument("--no-copy", action="store_true",
+                    help="do not copy the AUCell / eRegulon files into --out-dir")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -169,15 +184,19 @@ def main() -> None:
     print("-- TF expression from the paired object (blocked read) -------------")
     if not args.paired.exists():
         sys.exit(f"ERROR: paired object not found: {args.paired}")
-    tf_df = extract_tf_expression(args.paired, tfs, args.block)
+    tf_df, tot_df = extract_tf_expression(args.paired, tfs, args.block, want_totals=args.totals)
     tf_out = write_table(tf_df, args.out_dir, "tf_expression", index=True)
     print(f"  wrote {tf_out}  ({tf_out.stat().st_size / 1024**2:.1f} MB, "
           f"{tf_df.shape[0]:,} x {tf_df.shape[1] - 1})")
+    if tot_df is not None:
+        t_out = write_table(tot_df, args.out_dir, "metacell_rna_totals", index=True)
+        print(f"  wrote {t_out}  ({tot_df.shape[0]:,} metacells; rna_total min {tot_df.rna_total.min():.3g}, "
+              f"median {tot_df.rna_total.median():.3g})")
     print()
 
     print("-- copying the small files as-is -----------------------------------")
-    for src in (args.auc_direct, args.auc_extended,
-                args.ereg_direct, args.ereg_extended):
+    for src in (() if args.no_copy else (args.auc_direct, args.auc_extended,
+                                         args.ereg_direct, args.ereg_extended)):
         if not src.exists():
             print(f"  MISSING {src}")
             continue

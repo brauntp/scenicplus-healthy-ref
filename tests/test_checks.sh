@@ -413,6 +413,55 @@ mkenv g3_pre_nonet "${G3ENV[@]}"
 ( export UCSC_FIXTURE_MODE=nonet UCSC_FIXTURE_DIR="$D/ucsc"; runjob g3_pre_nonet b2_g3_fetch_login.sh ); rc=$?
 chk "B10 login fetch without network: exit 2 (got $rc), FETCH FAILED, no FETCH_DONE" bash -c "[[ $rc -eq 2 && '$(first_line "$RUN/runs/g3_pre_nonet/01_genome_annotation_check_fresh/FETCH_RESULT.txt")' == 'G3 FETCH FAILED' && ! -e '$RUN/runs/g3_pre_nonet/01_genome_annotation_check_fresh/FETCH_DONE' ]]"
 
+# ---------------------------------------------------------------- B18 extract_for_plots --totals --------
+hdr "B18 extract_for_plots.py --totals / --no-copy (pairing env)"
+XF="$RUN/fx_extract"; mkdir -p "$XF"
+"$PY_IO" - "$XF" <<'PYEOF' || bad "B18 fixture generation"
+import sys, h5py, numpy as np, pandas as pd
+d = sys.argv[1]
+rng = np.random.default_rng(7)
+X = rng.poisson(2.0, size=(7, 6)).astype(np.float32) / 3          # mean-count-like values
+cells = ["B_mc0", "B_mc1", "HSC MPP_mc0", "HSC MPP_mc1", "HSC MPP_mc2", "pDC_mc0", "pDC_mc1"]
+genes = ["G0", "G1", "G2", "G3", "G4", "G5"]
+with h5py.File(f"{d}/paired.h5mu", "w") as h:
+    g = h.create_group("mod/scRNA")
+    g.create_dataset("X", data=X)
+    o = g.create_group("obs"); o.attrs["_index"] = "Cell"; o.create_dataset("Cell", data=np.array(cells, dtype="S"))
+    v = g.create_group("var"); v.attrs["_index"] = "_index"; v.create_dataset("_index", data=np.array(genes, dtype="S"))
+np.save(f"{d}/X.npy", X)
+pd.DataFrame({"TF": ["G3", "G1", "GX"]}).to_csv(f"{d}/ereg_direct.tsv", sep="\t", index=False)
+PYEOF
+( cd "$XF" && "$PY_PAIR" "$RUN/repo/05_report/extract_for_plots.py" --paired paired.h5mu --ereg-direct ereg_direct.tsv \
+    --ereg-extended absent.tsv --auc-direct absent_a.h5mu --auc-extended absent_b.h5mu --out-dir out_new --block 3 \
+    --totals --no-copy > new.log 2>&1 ); rc=$?
+chk "B18 --totals --no-copy run exits 0 (got $rc)" test $rc -eq 0
+chk "B18 --no-copy: out dir holds only tf_expression + metacell_rna_totals" bash -c \
+    "[[ \$(ls '$XF/out_new' | sed 's/\\..*//' | sort -u | tr '\\n' ' ') == 'metacell_rna_totals tf_expression ' ]]"
+"$PY_IO" - "$XF" > "$XF/assert_new.log" 2>&1 <<'PYEOF'; rc=$?
+import sys, glob, numpy as np, pandas as pd
+d = sys.argv[1]
+def rd(stem):
+    p = glob.glob(f"{d}/out_new/{stem}.*")[0]
+    return pd.read_parquet(p) if p.endswith(".parquet") else pd.read_csv(p, index_col=0)
+X = np.load(f"{d}/X.npy")
+tf, tot = rd("tf_expression"), rd("metacell_rna_totals")
+if "metacell" in tf.columns: tf = tf.set_index("metacell")
+if "metacell" in tot.columns: tot = tot.set_index("metacell")
+assert list(tf.columns) == ["group", "G1", "G3"], list(tf.columns)
+assert np.allclose(tf[["G1", "G3"]].to_numpy(), X[:, [1, 3]]), "TF columns"
+assert np.allclose(tot.rna_total.to_numpy(), X.sum(1, dtype=np.float64)), "totals"
+assert list(tot.group) == ["B", "B", "HSC MPP", "HSC MPP", "HSC MPP", "pDC", "pDC"], list(tot.group)
+assert list(tot.index) == list(tf.index)
+print("ok")
+PYEOF
+chk "B18 TF columns == X[:, TFs], totals == row sums over ALL genes, groups from names (block 3 of 7 rows)" test $rc -eq 0
+( cd "$XF" && "$PY_PAIR" "$RUN/repo/05_report/extract_for_plots.py" --paired paired.h5mu --ereg-direct ereg_direct.tsv \
+    --ereg-extended absent.tsv --auc-direct absent_a.h5mu --auc-extended absent_b.h5mu --out-dir out_default \
+    > default.log 2>&1 ); rc=$?
+chk "B18 default run (no new flags) exits 0 (got $rc)" test $rc -eq 0
+chk "B18 default run writes no totals file" bash -c "! ls '$XF'/out_default/metacell_rna_totals.* >/dev/null 2>&1"
+chk "B18 default run still copies the eRegulon table" test -f "$XF/out_default/ereg_direct.tsv"
+
 # ---------------------------------------------------------------- repo untouched ---------
 hdr "no job wrote into the code tree"
 ( cd "$RUN/repo" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done ) > "$RUN/repo_after.sha256"
