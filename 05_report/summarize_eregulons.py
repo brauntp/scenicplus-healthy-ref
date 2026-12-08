@@ -12,11 +12,15 @@ in this repo read them.
 It also cross-references the caveats established earlier in the project, so a
 number is never reported without the reason it might be thin:
 
-  - three groups were dropped before region sets (too few independent metacells)
-  - Stromal retained only 60% of its regions through the database overlap
+  (build-2 values; build 1's are in tag build1)
+  - cDC has no DAR region set (2 independent metacells); Megakaryocyte Precursor
+    was dropped at pairing (39 ATAC cells)
+  - DAR peak retention through the database overlap is 70-87% (lowest Plasma Cell,
+    Late Erythroid, Cycling Progenitor, Stromal); topic sets 72-100%
   - both erythroid groups were the worst cross-modal alignments in pairing QC
-  - region sets are label-driven DARs, so cell-type-associated regulons are
-    found well and shared/continuous programs poorly
+  - region sets are 22 label-driven DAR sets plus 125 topic sets (K=125); the DARs
+    find cell-type-associated regulons well, the topics add shared and
+    sub-label programs
 
 COLUMN SCHEMA (read from scenicplus v1.0a2 `_format_egrns`, not guessed)
 ------------------------------------------------------------------------
@@ -54,18 +58,59 @@ except ImportError:
              f"       interpreter: {sys.executable}\n"
              "       Use the scplus-pairing env, or any env with pandas.")
 
-# Groups with too few independent metacells for a one-vs-rest DAR test. From the
-# region-set job's own log, which counted independent_metacell_equiv rather than
-# raw metacells.
-DROPPED = {"Late GMP": 3, "Pro-Monocyte": 1, "cDC": 2}
+# BUILD 2 values (Ted approved 2026-12-08; build-1 values are in tag build1).
+# Groups with too few independent metacells for a one-vs-rest DAR test
+# (DAR_MIN_INDEPENDENT 5; independent_metacell_equiv from the build-2 pairing
+# diagnostics, as used by region_sets.sbatch job 11618915).
+DROPPED = {"cDC": 2}
+# Groups dropped before pairing (fewer cells than the pairing minimum), value =
+# ATAC cells (G4 dry run / pairing job 11615013).
+DROPPED_AT_PAIRING = {"Megakaryocyte Precursor": 39}
 
-# Fraction of each region set's 5,000 regions that survived the
-# fraction_overlap 0.4 mapping into the cisTarget database, from the cisTarget
-# run log. Only the notable ends are listed.
-RETENTION = {"Stromal": 0.60, "HSC_MPP": 0.96}
+# Per DAR set: (peak retention, build-1 metric).
+#   peak retention = fraction of the set's 5,000 peaks with >= 1 SCREEN database region
+#     passing fraction_overlap 0.4 (G2 audit per-peak table, sha256 8492a6b8...).
+#   build-1 metric = database regions cisTarget reported for the set ('Running cisTarget
+#     for <set> which has N regions', ctx job 11621905) / 5,000. That count is database
+#     regions AFTER conversion (it equals the sum of each peak's passing database regions
+#     for all 147 sets), so it is not peak retention and can exceed 1; build 1's printed
+#     'Stromal 60%, HSC_MPP 96%' were this ratio.
+# Source: analysis session scripts/32_region_set_retention.py -> 32_region_set_retention.tsv.
+RETENTION = {
+    "Plasma_Cell": (0.7034, 0.7880),
+    "Late_Erythroid": (0.7048, 0.7868),
+    "Cycling_Progenitor": (0.7200, 0.7916),
+    "Stromal": (0.7244, 0.7942),
+    "Pre-B": (0.7504, 0.8406),
+    "Early_Erythroid": (0.7546, 0.8300),
+    "Early_Lymphoid": (0.7548, 0.8400),
+    "NK": (0.7720, 0.8588),
+    "EoBasoMast_Precursor": (0.7736, 0.8488),
+    "B": (0.7886, 0.8744),
+    "pDC": (0.7910, 0.8664),
+    "Pro-Monocyte": (0.8048, 0.8774),
+    "Early_GMP": (0.8076, 0.8718),
+    "Late_GMP": (0.8184, 0.8914),
+    "Pro-B": (0.8184, 0.9258),
+    "Naive_T": (0.8234, 0.9300),
+    "MEP": (0.8300, 0.9004),
+    "CD8_Memory_T": (0.8308, 0.9204),
+    "Monocyte": (0.8358, 0.9092),
+    "CD4_Memory_T": (0.8524, 0.9612),
+    "LMPP": (0.8642, 0.9640),
+    "HSC_MPP": (0.8688, 0.9478),
+}
+# Same peak-retention measure over the 125 topic sets (Topics_ntop_5000, K=125).
+TOPIC_RETENTION = {"n_sets": 125, "min": 0.7238, "median": 0.9726, "max": 0.9978}
 
-# Flagged in docs/QC_RESULT.md as the worst cross-modal alignments in pairing.
+# Worst cross-modal alignments in build-2 pairing QC (G5: median cross-modal gap
+# Late Erythroid 0.361, Early Erythroid 0.334) -- the same two groups as build 1.
 POOR_PAIRING = {"Early_Erythroid", "Late_Erythroid"}
+
+# Positive control B pass rule (SPEC_scenicplus_build2, approved 2026-12-04):
+# PASS iff P(>= observed of the distinct markers by chance) < 1e-6. Build 1 for reference.
+CONTROL_P_MAX = 1e-6
+BUILD1_CONTROL = "30/32, P = 8.4e-24"
 
 # Curated human TF repertoire size (Lambert et al., Cell 2018). Used only as the
 # denominator for the chance baseline on the lineage control.
@@ -188,6 +233,7 @@ def lineage_control(tfs: set[str]) -> None:
     print(f"    distinct markers  : {k}")
     print(f"    expected by chance: {exp:.1f} ({p_rand:.0%})")
     print(f"    observed          : {n_hit} ({n_hit/k:.0%})")
+    tail = None
     if n_hit > exp:
         try:
             from math import comb
@@ -195,7 +241,11 @@ def lineage_control(tfs: set[str]) -> None:
                        for i in range(n_hit, k + 1))
             print(f"    P(>= {n_hit} of {k} by chance) = {tail:.2e}")
         except (OverflowError, ValueError):
-            pass
+            tail = None
+    ok = tail is not None and tail < CONTROL_P_MAX
+    print(f"    POSITIVE CONTROL B: {'PASS' if ok else 'FAIL'}  "
+          f"(rule: P < {CONTROL_P_MAX:.0e}; observed {n_hit}/{k}, "
+          f"P = {'not computed' if tail is None else f'{tail:.2e}'}; build 1: {BUILD1_CONTROL})")
     print("    Enrichment over chance is the result; the raw fraction is not.")
     print("      An absent marker has three innocent explanations before")
     print("      'the pipeline failed': its cell type was dropped for too few")
@@ -312,13 +362,21 @@ def main() -> None:
     print("  metacells for a one-vs-rest DAR test):")
     for g, n in sorted(DROPPED.items(), key=lambda kv: kv[1]):
         print(f"    {g:<16} {n} independent metacell(s) -- contributes no "
-              f"region set, so no eRegulon can be specific to it")
+              f"DAR region set, so no DAR-driven eRegulon can be specific to it")
+    for g, n in sorted(DROPPED_AT_PAIRING.items()):
+        print(f"    {g:<16} dropped at pairing ({n} ATAC cells) -- absent from "
+              f"every metacell")
     print()
-    print("  Region retention through the fraction_overlap 0.4 database")
-    print("  mapping (5,000 regions per set as written):")
-    for g, r in sorted(RETENTION.items(), key=lambda kv: kv[1]):
-        flag = "  <- thinnest base of any group" if r < 0.7 else ""
-        print(f"    {g:<16} {r:.0%}{flag}")
+    print("  DAR peak retention through the fraction_overlap 0.4 database mapping")
+    print("  (peaks with >= 1 database region / 5,000; build-1 metric = database")
+    print("  regions cisTarget reported / 5,000, NOT peak retention, can exceed 1):")
+    low = min(RETENTION, key=lambda g: RETENTION[g][0])
+    for g, (r, b1) in sorted(RETENTION.items(), key=lambda kv: kv[1][0]):
+        flag = "  <- thinnest base of any group" if g == low else ""
+        print(f"    {g:<22} {r:.1%}   (build-1 metric {b1:.1%}){flag}")
+    tr = TOPIC_RETENTION
+    print(f"    topic sets ({tr['n_sets']}): peak retention median {tr['median']:.1%} "
+          f"(range {tr['min']:.1%}-{tr['max']:.1%})")
     print()
     print("  Pairing QC flagged these as the worst cross-modal alignments:")
     for g in sorted(POOR_PAIRING):
@@ -326,11 +384,10 @@ def main() -> None:
     print("    Thin results for these are the cross-modal gap surfacing")
     print("    downstream, not a pipeline failure.")
     print()
-    print("  STRUCTURAL, and the most important one: region sets are")
-    print("  label-driven DARs (one-vs-rest per cell type). That finds")
-    print("  cell-type-associated regulons well and shared or continuous")
-    print("  programs poorly. A TF absent here may be active everywhere")
-    print("  rather than nowhere.")
+    print("  STRUCTURAL: region sets are 22 label-driven DAR sets (one-vs-rest")
+    print("  per cell type) plus 125 topic sets (K=125). The DARs find")
+    print("  cell-type-associated regulons well; the topics add shared and")
+    print("  sub-label programs. A TF absent here may still be active broadly.")
     print()
     print(f"  TFs with at least one eRegulon: {len(tfs)}")
     print("=" * 74)
