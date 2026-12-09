@@ -2,7 +2,7 @@
 """
 Fixture generator for tests/test_checks.sh (build-2 change 8: G1, S5/G2 inputs, G3).
 
-Writes ONLY under --root (the test run dir). Needs numpy, pandas, h5py, pyarrow, pyyaml
+Writes ONLY under --root (the test run dir). Needs numpy, pandas, scipy, h5py, pyarrow, pyyaml
 (the local 'python' env). Creates:
   data/      synthetic ATAC h5ad (anndata on-disk layout via h5py), stage-27 twin, labels
              TSV.gz (+ a bad-name variant), cisTarget-like feather, migrated-parquet twin,

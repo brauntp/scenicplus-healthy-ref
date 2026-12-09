@@ -255,7 +255,8 @@ run, cfgp, dar_family, topic_family = sys.argv[1:5]
 base = yaml.safe_load(open(cfgp))
 src_dar = base["input_data"]["region_set_folder"] + "/" + dar_family
 # B13: real dry-run logs carry run_pipeline.sh's pre-flight text, which names prepare_GEX_ACC on
-# purpose (lines below as printed in build-2 dry run 11621800); the ok case must PASS with it.
+# purpose (the 'intended guard' and '[3/5] paired MuData hand-off' lines are from the build-2 dry run
+# 11621221 paste; the BYPASSED line is from run_pipeline.sh source); the ok case must PASS with it.
 preflight = (
     "ok    prepare_GEX_ACC input absent (intended guard): /x/01_atac/cistopic_obj.pkl\n"
     "ok    prepare_GEX_ACC input absent (intended guard): /x/00_rna/rna_processed.h5ad\n"
