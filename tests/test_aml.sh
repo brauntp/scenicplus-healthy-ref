@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# =============================================================================
+# tests/test_aml.sh -- fixture tests for the AML additions to 02_pair
+# =============================================================================
+#   tests/test_aml.sh <new run dir> <python env prefix>
+#
+# Builds tests/fixtures_aml.py and exercises ONLY the AML paths: A3 exclusion,
+# A4 median cap (including the maximin prefix property), the in-scope and
+# planned-arithmetic gates, membership obs columns, and A2 purity.
+# Healthy/build-2 behaviour is covered by tests/test_core.sh and is NOT retested
+# here. Refuses if <run dir> exists; deletes nothing.
+# =============================================================================
+set -uo pipefail
+RUN="${1:?usage: test_aml.sh <new run dir> <python env prefix>}"
+ENVP="${2:?python env prefix}"
+[[ -e "$RUN" ]] && { echo "refusing: $RUN exists"; exit 2; }
+SRC="$(cd "$(dirname "$0")/.." && pwd)"
+PY="$ENVP/bin/python"
+export PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$RUN"; RUN="$(cd "$RUN" && pwd)"
+SC="$SRC/02_pair/aggregate_atac_sparse.py"
+CW="$SRC/config/crosswalk_granja_bmm.tsv"
+LOG="$RUN/test_aml.log"
+N_PASS=0; N_FAIL=0
+ok()  { echo "PASS  $*" | tee -a "$LOG"; N_PASS=$((N_PASS+1)); }
+bad() { echo "FAIL  $*" | tee -a "$LOG"; N_FAIL=$((N_FAIL+1)); }
+expect() { local want="$1" name="$2"; shift 2
+    "$@" > "$RUN/out_$name.txt" 2>&1; local rc=$?
+    if [[ "$rc" == "$want" ]]; then ok "$name (exit $rc)"
+    else bad "$name (exit $rc, wanted $want)"; tail -4 "$RUN/out_$name.txt"; fi; }
+expect_nz() { local name="$1" pat="$2"; shift 2
+    "$@" > "$RUN/out_$name.txt" 2>&1; local rc=$?
+    if [[ "$rc" != 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt"; then ok "$name (exit $rc, '$pat')"
+    else bad "$name (exit $rc; '$pat' not found)"; tail -4 "$RUN/out_$name.txt"; fi; }
+
+"$PY" "$SRC/tests/fixtures_aml.py" "$RUN" > "$RUN/fixture.log" 2>&1 || { echo "fixture build failed"; cat "$RUN/fixture.log"; exit 2; }
+D="$RUN/data"
+BASE=(--atac "$D/atac.h5ad" --rna "$D/rna.h5ad"
+      --rna-latent-h5ad "$D/rna_glue.h5ad" --atac-latent-h5ad "$D/atac_glue.h5ad"
+      --latent-key X_glue --group-key patient_id --group-key-atac patient_id
+      --cells-per-metacell 10 --oversample 2 --min-cells-per-group 50 --seed 666)
+EXCL=(--exclude-obs-values "specimen=S3b,S3c")
+
+echo "== A3 exclusion and the in-scope gate ==" | tee -a "$LOG"
+expect 0 excl_gate_right "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
+    --expect-cells-rna 2060 --expect-cells-atac 1600 --dry-run --out "$RUN/x1.h5mu"
+expect 3 excl_gate_wrong "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
+    --expect-cells-rna 2061 --expect-cells-atac 1600 --dry-run --out "$RUN/x2.h5mu"
+expect_nz excl_typo_is_error "matched no" "$PY" "$SC" "${BASE[@]}" \
+    --exclude-obs-values "specimen=S3b,NOPE" --dry-run --out "$RUN/x3.h5mu"
+expect_nz excl_bad_key "not in rna obs" "$PY" "$SC" "${BASE[@]}" \
+    --exclude-obs-values "nosuchcol=S3b" --dry-run --out "$RUN/x4.h5mu"
+
+echo "== A4 median cap ==" | tee -a "$LOG"
+expect 0 cap_value_and_totals "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" --cap-rule median \
+    --expect-cap 60 --expect-groups 5 --planned-metacells-uncapped 320 \
+    --planned-metacells-capped 260 --planned-groups-at-cap 3 --dry-run --out "$RUN/x5.h5mu"
+expect 3 cap_wrong_expect_cap "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" --cap-rule median \
+    --expect-cap 59 --dry-run --out "$RUN/x6.h5mu"
+expect 3 planned_divergence_stops "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" --cap-rule median \
+    --planned-metacells-capped 999 --dry-run --out "$RUN/x7.h5mu"
+expect 0 no_cap_leaves_totals "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
+    --planned-metacells-uncapped 320 --planned-metacells-capped 320 \
+    --dry-run --out "$RUN/x8.h5mu"
+
+echo "== full runs: uncapped and capped ==" | tee -a "$LOG"
+for V in uncapped capped; do
+    O="$RUN/$V"; mkdir -p "$O"
+    CAP=(); [[ "$V" == capped ]] && CAP=(--cap-rule median --expect-cap 60)
+    expect 0 "run_$V" "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" "${CAP[@]}" \
+        --membership-obs patient_id --membership-obs specimen \
+        --donor-key-rna specimen --donor-key-atac specimen \
+        --membership-dir "$O" --selfcheck-per-group 3 \
+        --purity-out "$O/purity.tsv" --purity-rna-key predicted_CellType_Broad \
+        --purity-rna-qc-key mapping_error_QC --purity-rna-qc-pass Pass \
+        --purity-atac-key granja_predicted_celltype --purity-crosswalk "$CW" \
+        --out "$O/ACC_GEX.h5mu" --diagnostics "$O/diag"
+done
+
+echo "== assertions on the written outputs ==" | tee -a "$LOG"
+expect 0 assertions "$PY" "$SRC/tests/check_aml_outputs.py" "$RUN"
+
+echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
+[[ "$N_FAIL" == 0 ]]
