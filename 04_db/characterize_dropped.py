@@ -395,9 +395,17 @@ def main():
            "representable": kept, "dropped": drop, "tests": res,
            "verdict": verdict, "rationale": why}
     Path(f"{args.out}.summary.json").write_text(json.dumps(out, indent=2))
-    pd.DataFrame({"region": peaks, "representable": rep,
-                  "prevalence": prevalence, "strength": strength,
-                  "specificity": specificity}).to_csv(
+    _cols = {"region": peaks, "representable": rep,
+             "prevalence": prevalence, "strength": strength,
+             "specificity": specificity}
+    # Carry EVERY specificity reading into the per-peak table, not just the first.
+    # reanalyze_dropped.py's prevalence-MATCHED test is the primary one, and it can
+    # only run on a column that is here: a reading that reaches the summary but not
+    # this table yields only the naive statistic, which is the one this whole
+    # analysis exists to distrust.
+    for _k, _sp in zip(group_names[1:], specificities[1:]):
+        _cols[f"specificity_by_{_k}"] = _sp
+    pd.DataFrame(_cols).to_csv(
         f"{args.out}.per_peak.csv", index=False)
     print(f"  summary : {args.out}.summary.json")
     print(f"  per-peak: {args.out}.per_peak.csv")

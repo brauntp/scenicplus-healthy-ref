@@ -84,11 +84,21 @@ rc_c=${PIPESTATUS[0]}
 if (( rc_c != 0 )); then
     echo "ERROR: characterize_dropped.py exit $rc_c -- matched test not run" >&2; rc=1
 else
-    python "$B2_CODE/04_db/reanalyze_dropped.py" \
-        --per-peak "$OUT/dropped_characterization.per_peak.csv" \
-        --out      "$OUT/dropped_stratified" 2>&1 | tee "$OUT/reanalyze_dropped.log"
-    rc_r=${PIPESTATUS[0]}
-    (( rc_r == 0 )) || { echo "ERROR: reanalyze_dropped.py exit $rc_r" >&2; rc=1; }
+    # The prevalence-MATCHED test is the primary one, and it must run on BOTH
+    # readings. The naive statistic is confounded whichever grouping it comes from
+    # -- on this cohort the naive cell-type effect was +0.152 and collapsed to
+    # -0.0265 once matched, so reporting an unmatched by-patient number would be
+    # reporting exactly the statistic this analysis exists to distrust.
+    for COL in specificity "specificity_by_${PAIR_GROUP_KEY}"; do
+        TAG="${COL#specificity_by_}"; [[ "$COL" == specificity ]] && TAG="celltype"
+        python "$B2_CODE/04_db/reanalyze_dropped.py" \
+            --per-peak           "$OUT/dropped_characterization.per_peak.csv" \
+            --specificity-column "$COL" \
+            --out                "$OUT/dropped_stratified_$TAG" 2>&1 \
+            | tee "$OUT/reanalyze_dropped_$TAG.log"
+        rc_r=${PIPESTATUS[0]}
+        (( rc_r == 0 )) || { echo "ERROR: reanalyze_dropped.py on $COL exit $rc_r" >&2; rc=1; }
+    done
 fi
 
 ( cd "$OUT" && if command -v sha256sum >/dev/null 2>&1; then H="sha256sum"; else H="shasum -a 256"; fi

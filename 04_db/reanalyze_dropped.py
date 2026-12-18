@@ -118,6 +118,12 @@ def main():
     ap.add_argument("--min-per-cell", type=int, default=50,
                     help="skip strata with fewer than this in either class")
     ap.add_argument("--no-plot", action="store_true")
+    ap.add_argument("--specificity-column", default="specificity",
+                    help="which specificity column to run the matched test on. The "
+                         "AML run also has specificity_by_patient_id, and that "
+                         "reading needs the SAME prevalence matching: the naive "
+                         "statistic is confounded whichever grouping it comes "
+                         "from. (default: specificity)")
     args = ap.parse_args()
 
     if not args.per_peak.exists():
@@ -128,7 +134,12 @@ def main():
         sys.exit(f"ERROR: need columns {sorted(need)}; have {list(df.columns)}")
     rep = df["representable"].astype(bool).to_numpy()
     prev = df["prevalence"].to_numpy()
-    spec = df["specificity"].to_numpy()
+    if args.specificity_column not in df.columns:
+        sys.exit(f"ERROR: --specificity-column {args.specificity_column!r} not in "
+                 f"{args.per_peak} (have: {list(df.columns)}). A reading that was "
+                 "only summarised and never written per peak cannot be matched.")
+    print(f"[column] matched test on {args.specificity_column!r}")
+    spec = df[args.specificity_column].to_numpy()
 
     print(f"[input] {len(df):,} peaks | retained {rep.sum():,} | "
           f"dropped {(~rep).sum():,}")
