@@ -55,10 +55,18 @@ cfg_has() {  # cfg_has <KEY>
 for k in B2_CODE_EXPECTED RUN_DIR CONDA_BASE SCPLUS_ENV PAIRING_ENV; do
     expect 0 "aml_env_defines_$k" cfg_has "$k"
 done
-# OPEN values must stay EMPTY so the job that needs one stops rather than guesses.
-cfg_empty() { grep -Eq "^$1=$" "$SRC/config/aml.env"; }
-for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT; do
+# Values still OPEN must stay EMPTY, so the job that needs one stops rather than
+# guesses. This list shrinks as decisions are taken: PAIR_MAX_DENSE_GB and
+# PAIR_MEM were set from the 2026-12-18 dry run's MEASURED figures, and the two
+# A10 definitions from Ted's 2026-12-17 approval.
+# A trailing comment is allowed: `VAR=   # OPEN: ...` still assigns empty in sh.
+cfg_empty() { grep -Eq "^$1=[[:space:]]*(#.*)?$" "$SRC/config/aml.env"; }
+cfg_set()   { grep -Eq "^$1=[^[:space:]#]" "$SRC/config/aml.env"; }
+for k in TOPIC_MALLET_MEMORY STAGE27_H5AD; do
     expect 0 "aml_env_leaves_${k}_open" cfg_empty "$k"
+done
+for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT DAR_MAJORITY_SOURCE DAR_UNMAPPED_RULE; do
+    expect 0 "aml_env_records_decided_${k}" cfg_set "$k"
 done
 
 echo "== A3 exclusion and the in-scope gate ==" | tee -a "$LOG"

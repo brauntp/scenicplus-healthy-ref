@@ -1129,9 +1129,19 @@ def main():
                 print(f"  excluded {e['key']}={','.join(e['values'])}: "
                       f"RNA {e['n_rna']:,}, ATAC {e['n_atac']:,} cells")
         print(f"  dense output     : {gb:.1f} GB")
-        print(f"  + sparse inputs  : "
-              f"{(X_rna.data.nbytes + X_rna.indices.nbytes + X_atac.data.nbytes + X_atac.indices.nbytes)/1024**3:.1f} GB")
-        print(f"  -> request --mem at least {int(gb*1.35 + 14)}G")
+        sparse_gb = ((X_rna.data.nbytes + X_rna.indices.nbytes + X_rna.indptr.nbytes
+                      + X_atac.data.nbytes + X_atac.indices.nbytes
+                      + X_atac.indptr.nbytes) / 1024**3)
+        print(f"  + sparse inputs  : {sparse_gb:.1f} GB")
+        # The sparse inputs stay RESIDENT through aggregation -- aggregate_sparse
+        # indexes into X_rna and X_atac on every group -- so a recommendation
+        # based on the dense output alone understates the peak. On the AML cohort
+        # that was 125G advised against ~142 GB actually needed (dense 82.4 +
+        # sparse 59.5), which would have OOM-killed a multi-hour job. It went
+        # unnoticed on healthy only because the figures were small enough that
+        # the request covered the gap anyway.
+        print(f"  -> request --mem at least {int((gb + sparse_gb) * 1.25 + 16)}G"
+              f"   (dense {gb:.1f} + sparse {sparse_gb:.1f}, both resident)")
         print()
         if cap_record["cap"] is not None:
             print("  per group: name, rna_cells, atac_cells, metacells, "
