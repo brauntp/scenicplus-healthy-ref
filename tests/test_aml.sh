@@ -41,6 +41,23 @@ BASE=(--atac "$D/atac.h5ad" --rna "$D/rna.h5ad"
       --cells-per-metacell 10 --oversample 2 --min-cells-per-group 50 --seed 666)
 EXCL=(--exclude-obs-values "specimen=S3b,S3c")
 
+echo "== config/aml.env satisfies the build2_lib contract ==" | tee -a "$LOG"
+# b2_init sources B2_ENV and then asserts B2_CODE == B2_CODE_EXPECTED. A config
+# that names this anything else (AML_CODE_EXPECTED, say) leaves the variable
+# empty and EVERY job dies with "code and config disagree". Cheap to assert here,
+# expensive to discover on ARC.
+cfg_has() {  # cfg_has <KEY>
+    grep -Eq "^$1=[^[:space:]]" "$SRC/config/aml.env"
+}
+for k in B2_CODE_EXPECTED RUN_DIR CONDA_BASE SCPLUS_ENV PAIRING_ENV; do
+    expect 0 "aml_env_defines_$k" cfg_has "$k"
+done
+# OPEN values must stay EMPTY so the job that needs one stops rather than guesses.
+cfg_empty() { grep -Eq "^$1=$" "$SRC/config/aml.env"; }
+for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT; do
+    expect 0 "aml_env_leaves_${k}_open" cfg_empty "$k"
+done
+
 echo "== A3 exclusion and the in-scope gate ==" | tee -a "$LOG"
 expect 0 excl_gate_right "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
     --expect-cells-rna 2060 --expect-cells-atac 1600 --dry-run --out "$RUN/x1.h5mu"
