@@ -35,6 +35,9 @@ expect_nz() { local name="$1" pat="$2"; shift 2
 
 "$PY" "$SRC/tests/fixtures_aml.py" "$RUN" > "$RUN/fixture.log" 2>&1 || { echo "fixture build failed"; cat "$RUN/fixture.log"; exit 2; }
 D="$RUN/data"
+# a tiny annotation whose Gene column holds the fixture's v44 symbols
+printf 'Chromosome\tStart\tEnd\tStrand\tGene\tTranscription_Start_Site\n' > "$RUN/annot.tsv"
+for i in $(seq 0 149); do printf 'chr1\t%d\t%d\t+\tSYM%d\t%d\n' "$((i*1000))" "$((i*1000+500))" "$i" "$((i*1000))" >> "$RUN/annot.tsv"; done
 BASE=(--atac "$D/atac.h5ad" --rna "$D/rna.h5ad"
       --rna-latent-h5ad "$D/rna_glue.h5ad" --atac-latent-h5ad "$D/atac_glue.h5ad"
       --latent-key X_glue --group-key patient_id --group-key-atac patient_id
@@ -85,6 +88,7 @@ for V in uncapped capped; do
     O="$RUN/$V"; mkdir -p "$O"
     CAP=(); [[ "$V" == capped ]] && CAP=(--cap-rule median --expect-cap 60)
     expect 0 "run_$V" "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" "${CAP[@]}" \
+        --rna-var-names-from gene_name_v44 --drop-dup-var-columns \
         --membership-obs patient_id --membership-obs specimen \
         --donor-key-rna specimen --donor-key-atac specimen \
         --membership-dir "$O" --selfcheck-per-group 3 \
@@ -93,6 +97,20 @@ for V in uncapped capped; do
         --purity-atac-key granja_predicted_celltype --purity-crosswalk "$CW" \
         --out "$O/ACC_GEX.h5mu" --diagnostics "$O/diag"
 done
+
+echo "== gene naming: the self-named column must never be usable ==" | tee -a "$LOG"
+# The real defect: var 'gene_name' is present twice and every value is the
+# literal string "gene_name". Using it would name every gene "gene_name" and
+# build a near-empty search space that still produces output.
+expect_nz var_names_refuses_self_named "SELF-NAMED" "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
+    --rna-var-names-from gene_name --dry-run --out "$RUN/v1.h5mu"
+expect_nz var_names_refuses_non_unique "not 1:1" "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
+    --rna-var-names-from ambiguous_names --dry-run --out "$RUN/v2.h5mu"
+expect_nz var_names_refuses_missing_column "not in RNA var" "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \
+    --rna-var-names-from nosuchcolumn --dry-run --out "$RUN/v3.h5mu"
+# A8 check: same guard on the same column
+expect_nz a8_refuses_self_named "SELF-NAMED" "$PY" "$SRC/03_pipeline/annotation_symbol_overlap.py" \
+    --rna-h5ad "$D/rna.h5ad" --annotation "$RUN/annot.tsv" --gene-name-column gene_name
 
 echo "== qc_paired: lineage grouping and the per-patient report ==" | tee -a "$LOG"
 O="$RUN/capped"

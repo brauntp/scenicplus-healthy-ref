@@ -37,6 +37,12 @@ def main():
                          "possibility that must be measured before the positive "
                          "control is read, not after it.")
     ap.add_argument("--markers-out", type=Path, default=None)
+    ap.add_argument("--gene-name-column", default=None,
+                    help="read gene names from this var COLUMN instead of the var "
+                         "index (AML: gene_name_v44, because the var index is "
+                         "Ensembl gene_ids). Refuses a self-named column -- one "
+                         "whose every value is the literal column name, which is "
+                         "how the AML 02 output carries the broken 'gene_name'.")
     a = ap.parse_args()
     if (a.h5mu is None) == (a.rna_h5ad is None):
         sys.exit("ERROR: pass exactly one of --h5mu or --rna-h5ad")
@@ -44,12 +50,30 @@ def main():
     import pandas as pd
     src = a.h5mu if a.h5mu is not None else a.rna_h5ad
     grp = "mod/scRNA/var" if a.h5mu is not None else "var"
-    with h5py.File(src, "r") as fh:
-        if grp not in fh:
-            sys.exit(f"ERROR: {src} has no '{grp}' group -- wrong file kind?")
-        idx = fh[grp].attrs.get("_index", "_index")
-        idx = idx.decode() if isinstance(idx, bytes) else idx
-        raw = fh[f"{grp}/{idx}"][:]
+    if a.gene_name_column is not None:
+        import anndata
+        if a.h5mu is not None:
+            sys.exit("ERROR: --gene-name-column is for --rna-h5ad")
+        v = anndata.read_h5ad(src, backed="r").var
+        cols = [str(c) for c in v.columns]
+        if a.gene_name_column not in cols:
+            sys.exit(f"ERROR: --gene-name-column {a.gene_name_column!r} not in var "
+                     f"(have: {cols[:14]})")
+        col = v.iloc[:, cols.index(a.gene_name_column)].astype(str).str.strip()
+        if len(col) and bool((col == a.gene_name_column).all()):
+            sys.exit(f"ERROR: --gene-name-column {a.gene_name_column!r} is "
+                     "SELF-NAMED: every value is the literal column name. That is "
+                     "a header row broadcast into the data, not gene names. STOP.")
+        raw = col.to_numpy()
+        print(f"gene names from     : var column {a.gene_name_column!r} "
+              f"({col.nunique():,} unique of {len(col):,})")
+    else:
+        with h5py.File(src, "r") as fh:
+            if grp not in fh:
+                sys.exit(f"ERROR: {src} has no '{grp}' group -- wrong file kind?")
+            idx = fh[grp].attrs.get("_index", "_index")
+            idx = idx.decode() if isinstance(idx, bytes) else idx
+            raw = fh[f"{grp}/{idx}"][:]
     rna = {x.decode() if isinstance(x, bytes) else str(x) for x in raw}
     if a.expect_genes is not None and len(rna) != a.expect_genes:
         print(f"GATE genes FAIL: object carries {len(rna):,} genes, expected "

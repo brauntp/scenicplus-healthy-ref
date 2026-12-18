@@ -161,6 +161,56 @@ def aggregate_sparse(X, member_idx):
     return np.asarray((A @ X).todense(), dtype=np.float32)
 
 
+def self_named_columns(df):
+    """Columns whose every value equals the column's OWN NAME.
+
+    This is the signature of a header row broadcast into the data during a
+    merge, and it is how the AML guidance-graph output carries 'gene_name':
+    every row holds the literal string 'gene_name' instead of a symbol
+    (glue-integration docs/DECISIONS.md, aml-code 8f2c4b8). It is silent --
+    the column looks populated -- so it is detected rather than trusted.
+    """
+    out = []
+    for i, c in enumerate(df.columns):
+        col = df.iloc[:, i]
+        try:
+            if len(col) and bool((col.astype(str) == str(c)).all()):
+                out.append((i, str(c)))
+        except Exception:
+            continue
+    return out
+
+
+def clean_var(df, drop_dups, log=lambda m: None):
+    """Drop duplicate-named var columns (keep the first) and self-named ones.
+
+    Upstream recorded that the duplicated 'gene_name' raises pandas
+    InvalidIndexError inside scglue metacell_corr, so a paired object that
+    inherits it carries that failure forward.
+    """
+    if not drop_dups:
+        return df, {"dropped_duplicate": [], "dropped_self_named": []}
+    rec = {"dropped_duplicate": [], "dropped_self_named": []}
+    keep = []
+    seen = set()
+    selfnamed = {i for i, _ in self_named_columns(df)}
+    for i, c in enumerate(df.columns):
+        if c in seen:
+            rec["dropped_duplicate"].append(str(c))
+            continue
+        if i in selfnamed:
+            rec["dropped_self_named"].append(str(c))
+            seen.add(c)
+            continue
+        seen.add(c)
+        keep.append(i)
+    out = df.iloc[:, keep]
+    if rec["dropped_duplicate"] or rec["dropped_self_named"]:
+        log(f"var columns dropped -- duplicates {rec['dropped_duplicate']}, "
+            f"self-named (header broadcast into data) {rec['dropped_self_named']}")
+    return out, rec
+
+
 def _read_crosswalk(path):
     """side -> {label: lineage}, from config/crosswalk_granja_bmm.tsv."""
     import pandas as pd
@@ -546,6 +596,17 @@ def main():
     am.add_argument("--purity-rna-qc-pass", default=None)
     am.add_argument("--purity-atac-key", default=None)
     am.add_argument("--purity-crosswalk", type=Path, default=None)
+    am.add_argument("--rna-var-names-from", default=None, metavar="COLUMN",
+                    help="set the paired object's RNA gene names from this var "
+                         "column instead of the var index (AML: gene_name_v44). "
+                         "The index is kept as var 'gene_id', so the Ensembl ID is "
+                         "never lost. STOPS if the column is self-named (the broken "
+                         "'gene_name'), has blanks, or is not 1:1 -- a silent "
+                         "collapse here would build a near-empty SCENIC+ search "
+                         "space that still produces output.")
+    am.add_argument("--drop-dup-var-columns", action="store_true",
+                    help="drop duplicate-named var columns (keep the first) and any "
+                         "self-named column, in both modalities")
     am.add_argument("--purity-rna-side", default="bmm_broad")
     am.add_argument("--purity-atac-side", default="granja")
 
@@ -748,6 +809,39 @@ def main():
     X_rna = (rna.raw.X if args.use_raw else
              rna.layers[args.rna_layer] if args.rna_layer else rna.X)
     rna_var = rna.raw.var.copy() if args.use_raw else rna.var.copy()
+    atac_var = atac.var.copy()
+    var_record = {"rna_var_names_from": args.rna_var_names_from}
+    rna_var, var_record["rna_cleaned"] = clean_var(
+        rna_var, args.drop_dup_var_columns, _log)
+    atac_var, var_record["atac_cleaned"] = clean_var(
+        atac_var, args.drop_dup_var_columns, _log)
+    if args.rna_var_names_from is not None:
+        col = args.rna_var_names_from
+        if col not in rna_var.columns:
+            sys.exit(f"ERROR: --rna-var-names-from {col!r} not in RNA var "
+                     f"(have: {list(rna_var.columns)[:14]})")
+        bad = [c for _, c in self_named_columns(rna_var) if c == col]
+        if bad:
+            sys.exit(f"ERROR: --rna-var-names-from {col!r} is SELF-NAMED: every "
+                     f"value is the literal string {col!r}. That column is a "
+                     "header row broadcast into the data, not gene names. STOP.")
+        newnames = rna_var[col].astype(str).str.strip()
+        blank = int((newnames == "").sum() + newnames.isna().sum())
+        if blank:
+            sys.exit(f"ERROR: --rna-var-names-from {col!r} has {blank:,} blank "
+                     "values; refusing to name genes with blanks")
+        if not newnames.is_unique:
+            dup = newnames[newnames.duplicated()].unique()[:5].tolist()
+            sys.exit(f"ERROR: --rna-var-names-from {col!r} is not 1:1 "
+                     f"({len(newnames) - newnames.nunique():,} repeats, e.g. {dup}). "
+                     "Collapsing genes here would silently shrink the SCENIC+ "
+                     "search space. STOP; a mapping rule is Ted's decision.")
+        if "gene_id" not in rna_var.columns:
+            rna_var.insert(0, "gene_id", rna_var.index.astype(str))
+        rna_var.index = pd.Index(newnames.to_numpy(), name=None)
+        var_record["n_renamed"] = int(len(newnames))
+        _log(f"RNA gene names set from var {col!r}: {len(newnames):,} unique "
+             "names; original index kept as var 'gene_id'")
 
     # State what is actually being aggregated -- this ends up in the h5mu
     # provenance, and "were these counts or normalized values" is the first
@@ -1077,7 +1171,7 @@ def main():
                        ).set_index("metacell")
     md = mudata.MuData({
         "scRNA": anndata.AnnData(X=M_rna, obs=obs.copy(), var=rna_var),
-        "scATAC": anndata.AnnData(X=M_atac, obs=obs.copy(), var=atac.var.copy())})
+        "scATAC": anndata.AnnData(X=M_atac, obs=obs.copy(), var=atac_var)})
     md.uns["glue_pairing"] = {
         "method": "GLUE-latent maximin-anchored kNN metacells, RAW SPARSE aggregation",
         "imputation": "NONE -- aggregation over k cells replaces topic imputation",
@@ -1112,6 +1206,7 @@ def main():
         "rna_qc_filter": json.dumps(qc_record) if qc_record else "none",
         "exclusions": json.dumps(exclusions) if exclusions else "none",
         "cap": json.dumps(cap_record),
+        "var_handling": json.dumps(var_record),
         "input_sha256": json.dumps(input_sha256)})
     if args.out.exists():
         sys.exit(f"ERROR: {args.out} exists; refusing to overwrite")
@@ -1146,6 +1241,7 @@ def main():
                    "rna_qc_filter": qc_record,
                    "exclusions": exclusions,
                    "cap": cap_record,
+                   "var_handling": var_record,
                    "purity": purity,
                    "input_sha256": input_sha256,
                    "membership": membership}

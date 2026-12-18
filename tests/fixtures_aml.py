@@ -103,10 +103,33 @@ for _i, _lin in enumerate(_lins):
     _cols = np.arange(_i * 60, _i * 60 + 60)
     Xa[np.ix_(_rows, _cols)] = (rng.poisson(3.0, size=(len(_rows), len(_cols)))
                                 .clip(0, 4).astype(np.int32))
-genes = pd.DataFrame(index=[f"G{i}" for i in range(NG)])
+# var is built to reproduce the REAL defect found on 2026-12-18: the index is
+# Ensembl gene_ids, 'gene_name' appears TWICE and every value is the literal
+# string "gene_name" (a header row broadcast into the data), and the usable
+# symbols live in gene_name_v44. 'ambiguous_names' is not in the real object; it
+# exists so the 1:1 guard has something to refuse.
+genes = pd.DataFrame(index=[f"ENSG{i:011d}" for i in range(NG)])
+genes["gene_name"] = "gene_name"
+genes["gene_name_v44"] = [f"SYM{i}" for i in range(NG)]
+genes["ambiguous_names"] = [f"SYM{i // 2}" for i in range(NG)]
+genes["gene_source"] = "ensembl_havana"
+# The duplicate is injected after writing, below: current anndata REFUSES to
+# write a repeated column name, while the real file (written by an older
+# version) lists 'gene_name' twice in the var group's column-order attribute and
+# so reads back as two identical columns from one dataset.
 peaks = pd.DataFrame(index=[f"chr1:{i*1000}-{i*1000+500}" for i in range(NP)])
 
 ad.AnnData(X=Xr, obs=obs_r, var=genes).write_h5ad(D / "rna.h5ad")
+
+# reproduce the real on-disk shape: 'gene_name' listed twice in column-order
+import h5py
+with h5py.File(D / "rna.h5ad", "r+") as _f:
+    _v = _f["var"]
+    _order = [x.decode() if isinstance(x, bytes) else str(x)
+              for x in _v.attrs["column-order"]]
+    _i = _order.index("gene_name")
+    _order.insert(_i + 1, "gene_name")
+    _v.attrs["column-order"] = np.array(_order, dtype=object)
 ad.AnnData(X=Xa, obs=obs_a, var=peaks).write_h5ad(D / "atac.h5ad")
 pr = rng.permutation(len(obs_r)); pa = rng.permutation(len(obs_a))
 ad.AnnData(obs=pd.DataFrame(index=obs_r.index[pr]),

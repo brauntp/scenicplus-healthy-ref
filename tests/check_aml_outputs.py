@@ -108,6 +108,33 @@ for v in ("uncapped", "capped"):
           diag[v]["membership"]["selfcheck"]["pass"],
           f"{diag[v]['membership']['selfcheck']['metacell_rows_checked']} rows re-aggregated")
 
+# -- gene naming: the paired object must carry symbols, not Ensembl IDs -------
+import anndata as _ad
+for v in ("uncapped", "capped"):
+    rv = _ad.read_h5ad(RUN / v / "ACC_GEX.h5mu", backed="r").var if False else None
+import h5py as _h5
+for v in ("uncapped", "capped"):
+    with _h5.File(RUN / v / "ACC_GEX.h5mu", "r") as f:
+        g = f["mod/scRNA/var"]
+        idx = g.attrs.get("_index", "_index")
+        idx = idx.decode() if isinstance(idx, bytes) else idx
+        names = [x.decode() if isinstance(x, bytes) else str(x) for x in g[idx][:]]
+        cols = [x.decode() if isinstance(x, bytes) else str(x)
+                for x in g.attrs.get("column-order", [])]
+    check(f"{v}: RNA gene names are v44 symbols, not Ensembl IDs",
+          all(n.startswith("SYM") for n in names[:5]), str(names[:3]))
+    check(f"{v}: the Ensembl ID is kept as var 'gene_id'", "gene_id" in cols, str(cols))
+    check(f"{v}: the corrupt self-named 'gene_name' column is gone",
+          "gene_name" not in cols, str(cols))
+    check(f"{v}: no duplicate var column names remain",
+          len(cols) == len(set(cols)), str(cols))
+    check(f"{v}: the intact v44 column is retained", "gene_name_v44" in cols, str(cols))
+    vh = json.load(open(RUN / v / "diag.json"))["var_handling"]
+    check(f"{v}: the rename and the drops are recorded in provenance",
+          vh["rna_var_names_from"] == "gene_name_v44"
+          and "gene_name" in vh["rna_cleaned"]["dropped_self_named"],
+          str(vh))
+
 # -- qc_paired: per-patient report and the zero-marker guard -----------------
 pp = pd.read_csv(RUN / "qc_per_patient.tsv", sep="\t").set_index("patient")
 check("qc: per-patient row for all 5 patients", len(pp) == 5, str(len(pp)))
