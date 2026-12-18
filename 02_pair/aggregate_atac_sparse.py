@@ -64,6 +64,29 @@ All optional; without them the script behaves exactly as in build 1.
   --group-flags                        per-group flag columns (Granja agreement) joined
                                        beside the diagnostics; never a filter (S2)
 The paired object's obs column is always named --group-key (the RNA key).
+
+AML ADDITIONS (SPEC_aml_scenicplus.md; config/aml.env)
+------------------------------------------------------
+All optional and OFF by default; without them this script behaves exactly as in
+build 2, which is what the healthy fixture tests pin.
+  --exclude-obs-values KEY=V1,V2       drop cells by an obs value in BOTH modalities
+                                       BEFORE grouping (A3 specimen exclusion)
+  --expect-cells-rna / --expect-cells-atac
+                                       gate on the in-scope cell counts after exclusions
+  --cap-rule median                    A4: cap metacells per group at the MEDIAN of the
+                                       per-group counts, keeping the FIRST <cap> anchors
+                                       of the maximin order. The cap is COMPUTED here
+                                       from this job's own counts, never supplied.
+  --expect-cap, --planned-*            compare the computed arithmetic with the planned
+                                       figures and STOP on a divergence (A4: this job is
+                                       the authority, the planned figures are the estimate,
+                                       so a divergence is Ted's decision, not an override)
+  --membership-obs KEY                 extra obs column carried into both membership files
+                                       (A9: patient and specimen travel with every row)
+  --purity-out + --purity-*            per-metacell label purity, REPORTING ONLY (A2)
+
+A2 is the reason the group key and the label keys are separate flags here: in the
+AML run the group key is patient_id and NO cell-type label enters the grouping.
 """
 from __future__ import annotations
 
@@ -138,6 +161,111 @@ def aggregate_sparse(X, member_idx):
     return np.asarray((A @ X).todense(), dtype=np.float32)
 
 
+def _read_crosswalk(path):
+    """side -> {label: lineage}, from config/crosswalk_granja_bmm.tsv."""
+    import pandas as pd
+    cw = pd.read_csv(path, sep="\t", dtype=str)
+    need = {"side", "label", "lineage"}
+    if not need.issubset(cw.columns):
+        sys.exit(f"ERROR: {path} needs columns {sorted(need)}; has {list(cw.columns)}")
+    return {s: dict(zip(d["label"], d["lineage"])) for s, d in cw.groupby("side")}
+
+
+def _top_share(vals):
+    """(top value, its share of the non-missing members, n non-missing)."""
+    v = [x for x in vals if x is not None]
+    if not v:
+        return "NA", float("nan"), 0
+    u, c = np.unique(np.asarray(v, dtype=object), return_counts=True)
+    j = int(np.argmax(c))
+    return str(u[j]), float(c[j]) / len(v), len(v)
+
+
+def write_purity(args, plan, names, rna, atac):
+    """A2: per-metacell label purity -- REPORTING ONLY, never a filter.
+
+    RNA label  = --purity-rna-key, counted ONLY on --purity-rna-qc-pass cells
+                 (the QC call restricts this table, not which cells are paired).
+    ATAC label = --purity-atac-key, counted on every ATAC cell in scope.
+    lineage    = the label mapped through its crosswalk side; a label absent from
+                 the crosswalk becomes 'unmapped' and is counted, never dropped.
+    """
+    import pandas as pd
+    if args.purity_out.exists():
+        sys.exit(f"ERROR: {args.purity_out} exists; refusing to overwrite")
+    for flag, key, ad_, nm in (("--purity-rna-key", args.purity_rna_key, rna, "RNA"),
+                               ("--purity-atac-key", args.purity_atac_key, atac, "ATAC")):
+        if key is None:
+            sys.exit(f"ERROR: --purity-out needs {flag}")
+        if key not in ad_.obs.columns:
+            sys.exit(f"ERROR: {flag} {key!r} not in {nm} obs")
+    if args.purity_crosswalk is None:
+        sys.exit("ERROR: --purity-out needs --purity-crosswalk")
+    sides = _read_crosswalk(args.purity_crosswalk)
+    for flag, side in (("--purity-rna-side", args.purity_rna_side),
+                       ("--purity-atac-side", args.purity_atac_side)):
+        if side not in sides:
+            sys.exit(f"ERROR: {flag} {side!r} absent from the crosswalk "
+                     f"(sides present: {sorted(sides)})")
+    m_r, m_a = sides[args.purity_rna_side], sides[args.purity_atac_side]
+
+    rl = rna.obs[args.purity_rna_key].astype(str).str.strip().to_numpy().astype(object)
+    al = atac.obs[args.purity_atac_key].astype(str).str.strip().to_numpy().astype(object)
+    n_qc_excluded = 0
+    if args.purity_rna_qc_key is not None:
+        if args.purity_rna_qc_pass is None:
+            sys.exit("ERROR: --purity-rna-qc-key needs --purity-rna-qc-pass")
+        if args.purity_rna_qc_key not in rna.obs.columns:
+            sys.exit(f"ERROR: --purity-rna-qc-key {args.purity_rna_qc_key!r} not in RNA obs")
+        ok = (rna.obs[args.purity_rna_qc_key].astype(str).str.strip().to_numpy()
+              == args.purity_rna_qc_pass)
+        n_qc_excluded = int((~ok).sum())
+        rl = np.where(ok, rl, None)
+        _log(f"purity: {n_qc_excluded:,} RNA cells are not "
+             f"{args.purity_rna_qc_key}=={args.purity_rna_qc_pass!r} and do not count "
+             "toward purity (they are still paired)")
+
+    rows, row0 = [], 0
+    for g, ir, ia, mem_r, mem_a in plan:
+        n = mem_r.shape[0]
+        mc = names[row0:row0 + n]
+        Lr, La = rl[ir[mem_r]], al[ia[mem_a]]
+        for i in range(n):
+            lr, la = list(Lr[i]), list(La[i])
+            tr, pr, nr_lab = _top_share(lr)
+            ta, pa, na_lab = _top_share(la)
+            gr_l = [None if x is None else m_r.get(x, "unmapped") for x in lr]
+            ga_l = [None if x is None else m_a.get(x, "unmapped") for x in la]
+            tlr, plr, _ = _top_share(gr_l)
+            tla, pla, _ = _top_share(ga_l)
+            rows.append({"metacell": mc[i], "group": g,
+                         "n_rna_members": len(lr), "n_rna_counted": nr_lab,
+                         "rna_top_label": tr, "rna_label_purity": round(pr, 6),
+                         "n_atac_members": len(la), "n_atac_counted": na_lab,
+                         "atac_top_label": ta, "atac_label_purity": round(pa, 6),
+                         "rna_top_lineage": tlr, "rna_lineage_purity": round(plr, 6),
+                         "atac_top_lineage": tla, "atac_lineage_purity": round(pla, 6),
+                         "lineage_agree": bool(tlr == tla)})
+        row0 += n
+    df = pd.DataFrame(rows)
+    args.purity_out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(args.purity_out, sep="\t", index=False)
+    q = [0.05, 0.25, 0.5, 0.75, 0.95]
+    summ = {"file": str(args.purity_out), "sha256": _sha256(args.purity_out),
+            "n_metacells": int(len(df)),
+            "rna_qc_key": args.purity_rna_qc_key,
+            "n_rna_cells_not_counted": n_qc_excluded,
+            "lineage_agree_fraction": round(float(df["lineage_agree"].mean()), 6),
+            "n_unmapped_rna_top": int((df["rna_top_lineage"] == "unmapped").sum()),
+            "n_unmapped_atac_top": int((df["atac_top_lineage"] == "unmapped").sum())}
+    for c in ("rna_label_purity", "atac_label_purity",
+              "rna_lineage_purity", "atac_lineage_purity"):
+        summ[f"{c}_quantiles"] = {str(x): round(float(df[c].quantile(x)), 6) for x in q}
+    _log(f"purity: wrote {args.purity_out} ({len(df):,} metacells); "
+         f"lineage agreement {summ['lineage_agree_fraction']:.3f}")
+    return summ
+
+
 def write_membership(args, plan, anchors_by_group, rna, atac, X_rna, X_atac,
                      names):
     """S4: persist which cells make up each metacell, keyed by cell NAME, then
@@ -173,6 +301,13 @@ def write_membership(args, plan, anchors_by_group, rna, atac, X_rna, X_atac,
                           ("atac", atac, args.donor_key_atac)):
         donors[mod] = (ad_.obs[key].astype(str).to_numpy() if key
                        else np.full(ad_.n_obs, "NA", dtype=object))
+    # AML: extra obs columns travel with EVERY member row (patient, specimen).
+    extra = {"rna": {}, "atac": {}}
+    for key in (args.membership_obs or []):
+        for mod, ad_ in (("rna", rna), ("atac", atac)):
+            if key not in ad_.obs.columns:
+                sys.exit(f"ERROR: --membership-obs {key!r} not in {mod} obs")
+            extra[mod][key] = ad_.obs[key].astype(str).to_numpy()
 
     frames = {"rna": [], "atac": []}
     row0 = 0
@@ -188,11 +323,14 @@ def write_membership(args, plan, anchors_by_group, rna, atac, X_rna, X_atac,
         for mod, idx, mem in (("rna", ir, mem_r), ("atac", ia, mem_a)):
             glob = idx[mem]                                  # (n, k) global rows
             k = glob.shape[1]
-            frames[mod].append(pd.DataFrame({
-                "metacell": np.repeat(mc, k), "group": g,
-                "cell": cells[mod][glob.ravel()],
-                dcol[mod]: donors[mod][glob.ravel()],
-                "is_anchor": (glob == anc_glob[mod][:, None]).ravel()}))
+            flat = glob.ravel()
+            cols = {"metacell": np.repeat(mc, k), "group": g,
+                    "cell": cells[mod][flat],
+                    dcol[mod]: donors[mod][flat]}
+            for xk, xv in extra[mod].items():          # empty -> build-2 columns exactly
+                cols[xk] = xv[flat]
+            cols["is_anchor"] = (glob == anc_glob[mod][:, None]).ravel()
+            frames[mod].append(pd.DataFrame(cols))
         row0 += n
     if row0 != len(names):
         sys.exit(f"ERROR: plan covers {row0} metacells, names list has {len(names)}")
@@ -375,6 +513,42 @@ def main():
                     help="gate: stop (exit 3) unless exactly this many groups are kept")
     b2.add_argument("--expect-metacells", type=int, default=None,
                     help="gate: stop (exit 3) unless exactly this many metacells are planned")
+    # -- AML additions (SPEC_aml_scenicplus.md; config/aml.env) ---------------
+    am = ap.add_argument_group("AML additions (all optional; absent = build-2 behaviour)")
+    am.add_argument("--exclude-obs-values", action="append", default=[],
+                    metavar="KEY=V1,V2",
+                    help="drop cells whose obs[KEY] is one of these values, in BOTH "
+                         "modalities, BEFORE grouping (A3). Repeatable. A value that "
+                         "matches no cell is an ERROR, so a typo cannot quietly "
+                         "exclude nothing.")
+    am.add_argument("--expect-cells-rna", type=int, default=None,
+                    help="gate: in-scope RNA cells after exclusions (exit 3 on mismatch)")
+    am.add_argument("--expect-cells-atac", type=int, default=None,
+                    help="gate: in-scope ATAC cells after exclusions")
+    am.add_argument("--cap-rule", choices=["none", "median"], default="none",
+                    help="A4. 'median' caps every group at the MEDIAN of the per-group "
+                         "metacell counts, keeping the FIRST <cap> anchors of the "
+                         "maximin order. The cap is computed from this job's own counts "
+                         "and reported; it is never supplied. (default: none)")
+    am.add_argument("--expect-cap", type=int, default=None,
+                    help="gate: the computed cap must equal this")
+    am.add_argument("--planned-metacells-uncapped", type=int, default=None)
+    am.add_argument("--planned-metacells-capped", type=int, default=None)
+    am.add_argument("--planned-groups-at-cap", type=int, default=None)
+    am.add_argument("--membership-obs", action="append", default=[], metavar="KEY",
+                    help="obs column copied into BOTH membership files as an extra "
+                         "column; must exist in both modalities. Repeatable.")
+    am.add_argument("--purity-out", type=Path, default=None,
+                    help="write the per-metacell label purity table here (A2; reporting only)")
+    am.add_argument("--purity-rna-key", default=None)
+    am.add_argument("--purity-rna-qc-key", default=None,
+                    help="restricts the PURITY table only -- NOT which cells are paired")
+    am.add_argument("--purity-rna-qc-pass", default=None)
+    am.add_argument("--purity-atac-key", default=None)
+    am.add_argument("--purity-crosswalk", type=Path, default=None)
+    am.add_argument("--purity-rna-side", default="bmm_broad")
+    am.add_argument("--purity-atac-side", default="granja")
+
     args = ap.parse_args()
 
     # -- validate paths BEFORE importing or reading anything -----------------
@@ -612,6 +786,49 @@ def main():
     ga, n_bad_a = _labels(atac, "ATAC", gk_atac)
     UNL = "\x00UNLABELLED"
 
+    # -- A3 exclusions (AML): drop cells BEFORE grouping ----------------------
+    # Marking a cell UNLABELLED is the established idiom here (the RNA QC filter
+    # below does the same): an UNLABELLED cell joins no group, so it reaches
+    # neither the anchors, the membership files nor the self-check. Doing it this
+    # way leaves every row index of X untouched, so nothing downstream shifts.
+    exclusions = []
+    if args.exclude_obs_values:
+        gr, ga = gr.copy(), ga.copy()
+        for spec in args.exclude_obs_values:
+            if "=" not in spec:
+                sys.exit(f"ERROR: --exclude-obs-values wants KEY=V1,V2; got {spec!r}")
+            key, raw = spec.split("=", 1)
+            vals = [v.strip() for v in raw.split(",") if v.strip()]
+            if not vals:
+                sys.exit(f"ERROR: --exclude-obs-values {spec!r} lists no value")
+            rec = {"key": key, "values": vals}
+            for mod, ad_, arr in (("rna", rna, gr), ("atac", atac, ga)):
+                if key not in ad_.obs.columns:
+                    sys.exit(f"ERROR: --exclude-obs-values key {key!r} not in {mod} obs")
+                col = ad_.obs[key].astype(str).str.strip().to_numpy()
+                per = {v: int((col == v).sum()) for v in vals}
+                missing = sorted(v for v, n in per.items() if n == 0)
+                if missing:
+                    sys.exit(f"ERROR: --exclude-obs-values {key}={missing} matched no "
+                             f"{mod} cell. A value that excludes nothing is a typo, "
+                             "not a no-op. STOP.")
+                hit = np.isin(col, vals)
+                arr[hit] = UNL
+                rec[f"n_{mod}"] = int(hit.sum())
+                rec[f"per_value_{mod}"] = per
+            exclusions.append(rec)
+            _log(f"A3 exclusion {key} in {vals}: RNA {rec['n_rna']:,}, "
+                 f"ATAC {rec['n_atac']:,} cells marked out of scope")
+    if args.expect_cells_rna is not None or args.expect_cells_atac is not None:
+        n_r, n_a = int((gr != UNL).sum()), int((ga != UNL).sum())
+        ok_r = args.expect_cells_rna is None or n_r == args.expect_cells_rna
+        ok_a = args.expect_cells_atac is None or n_a == args.expect_cells_atac
+        print(f"GATE in-scope cells {'PASS' if (ok_r and ok_a) else 'FAIL'}: "
+              f"RNA {n_r:,} (expected {args.expect_cells_rna}), "
+              f"ATAC {n_a:,} (expected {args.expect_cells_atac})", flush=True)
+        if not (ok_r and ok_a):
+            sys.exit(3)
+
     # -- explicit RNA QC filter (build 2, S2) ----------------------------------
     # Only --rna-qc-pass cells are grouped. A non-pass cell carrying a label means
     # the label source and the QC call disagree about which cells exist: STOP.
@@ -659,6 +876,12 @@ def main():
     # ---------------------------------------------------------------------
     plan, names, diags, dropped = [], [], {}, []
     anchors_by_group = {}
+
+    # -- PASS 1: sizes only. No anchors are drawn and the rng is not touched. --
+    # A group's metacell count depends only on its cell counts, so every count is
+    # known before any anchor exists. A4's cap is the MEDIAN of those counts, so
+    # it cannot be known inside a single pass -- hence the split.
+    sizes = []
     for g in groups:
         ir = np.flatnonzero(gr == g)
         ia = np.flatnonzero(ga == g)
@@ -670,11 +893,49 @@ def main():
         n_mc = max(1, int(base_mc * args.oversample))
         eff_ov = args.oversample
         if args.min_metacells_per_group and n_mc < args.min_metacells_per_group:
-            capped = int(base_mc * args.max_oversample)
-            n_mc = max(1, min(args.min_metacells_per_group, capped))
+            capped_fl = int(base_mc * args.max_oversample)
+            n_mc = max(1, min(args.min_metacells_per_group, capped_fl))
             eff_ov = n_mc / max(base_mc, 1e-9)
             _log(f"group {g!r}: small population, raising oversample to "
                  f"{eff_ov:.1f}x to reach {n_mc} metacells")
+        sizes.append({"group": g, "ir": ir, "ia": ia, "base_mc": base_mc,
+                      "eff_ov": eff_ov, "n_mc_uncapped": n_mc})
+
+    if not sizes:
+        sys.exit("ERROR: every group was dropped; lower --min-cells-per-group")
+
+    # -- A4 per-group cap -----------------------------------------------------
+    cap = None
+    cap_record = {"rule": args.cap_rule, "cap": None,
+                  "n_groups": len(sizes),
+                  "n_uncapped_total": int(sum(x["n_mc_uncapped"] for x in sizes))}
+    if args.cap_rule == "median":
+        counts = np.array([x["n_mc_uncapped"] for x in sizes], dtype=np.int64)
+        cap = int(np.floor(np.median(counts)))
+        cap_record["cap"] = cap
+        cap_record["n_groups_reduced"] = int((counts > cap).sum())
+        _log(f"A4 cap = median of {len(counts)} per-group counts = {cap:,}; "
+             f"{cap_record['n_groups_reduced']} groups strictly reduced")
+        if args.expect_cap is not None and cap != args.expect_cap:
+            print(f"GATE cap FAIL: computed cap {cap:,} != --expect-cap "
+                  f"{args.expect_cap:,}", flush=True)
+            sys.exit(3)
+    for x in sizes:
+        x["n_mc"] = min(x["n_mc_uncapped"], cap) if cap is not None else x["n_mc_uncapped"]
+        x["was_capped"] = x["n_mc"] < x["n_mc_uncapped"]
+    cap_record["n_capped_total"] = int(sum(x["n_mc"] for x in sizes))
+    cap_record["n_groups_at_cap"] = (int(sum(x["n_mc"] == cap for x in sizes))
+                                     if cap is not None else 0)
+
+    # -- PASS 2: anchors and memberships, in the SAME group order as build 2. --
+    # One rng draw per group, in group order, exactly as before: with --cap-rule
+    # none this reproduces the healthy run bit for bit. Under a cap, taking the
+    # first <cap> anchors of the maximin order gives the same anchors as drawing
+    # <cap> directly, because farthest-point sampling is deterministic once its
+    # first point is drawn -- so a capped group keeps the SPREAD of the full run.
+    for s in sizes:
+        g, ir, ia = s["group"], s["ir"], s["ia"]
+        n_mc, eff_ov, base_mc = s["n_mc"], s["eff_ov"], s["base_mc"]
         Zr_g, Za_g = Zr[ir], Za[ia]
         anchors = maximin_anchors(np.vstack([Zr_g, Za_g]), n_mc, rng)
         A = np.vstack([Zr_g, Za_g])[anchors]
@@ -689,6 +950,13 @@ def main():
         d_a = 1.0 - (A * Za_g[mem_a[:, 0]]).sum(1)
         diags[g] = {"n_rna_cells": int(len(ir)), "n_atac_cells": int(len(ia)),
                     "n_metacells": int(A.shape[0]),
+                    # present ONLY under a cap, so --cap-rule none leaves the
+                    # healthy diagnostics byte-identical to build 2
+                    **({"n_metacells_uncapped": int(s["n_mc_uncapped"]),
+                        "was_capped": bool(s["was_capped"]),
+                        "effective_oversample_after_cap":
+                            round(float(n_mc / max(base_mc, 1e-9)), 2)}
+                       if args.cap_rule != "none" else {}),
                     "effective_oversample": round(float(eff_ov), 2),
                     # Independent-observation equivalent: how many NON-overlapping
                     # metacells this population could support. Use THIS, not
@@ -699,7 +967,8 @@ def main():
                     "median_crossmodal_gap": float(np.median(np.abs(d_r - d_a))),
                     "rna_cell_reuse_mean": float(mem_r.size / max(len(ir), 1)),
                     "atac_cell_reuse_mean": float(mem_a.size / max(len(ia), 1))}
-        _log(f"group {g!r}: RNA {len(ir)}, ATAC {len(ia)} -> {A.shape[0]} metacells")
+        _log(f"group {g!r}: RNA {len(ir)}, ATAC {len(ia)} -> {A.shape[0]} metacells"
+             + (f" (capped from {s['n_mc_uncapped']:,})" if s["was_capped"] else ""))
 
     if not plan:
         sys.exit("ERROR: every group was dropped; lower --min-cells-per-group")
@@ -718,6 +987,28 @@ def main():
               f"{[d['group'] for d in dropped]}", flush=True)
         if not (ok_g and ok_m):
             sys.exit(3)
+    # -- A4 planned-vs-actual -------------------------------------------------
+    # A4 and the handoff both say: the planned figures are the handoff FORMULA and
+    # THIS JOB is the authority. So a divergence is not something to override
+    # silently in either direction -- it stops and goes to Ted.
+    _planned = [("metacells uncapped", cap_record["n_uncapped_total"],
+                 args.planned_metacells_uncapped),
+                ("metacells after cap", cap_record["n_capped_total"],
+                 args.planned_metacells_capped),
+                ("groups at cap", cap_record["n_groups_at_cap"],
+                 args.planned_groups_at_cap)]
+    _planned = [(nm, got, want) for nm, got, want in _planned if want is not None]
+    if _planned:
+        for nm, got, want in _planned:
+            print(f"PLANNED {nm}: computed {got:,}, planned {want:,} -- "
+                  f"{'match' if got == want else 'DIVERGES'}", flush=True)
+        if any(got != want for _, got, want in _planned):
+            print("GATE planned-arithmetic FAIL: this job's own arithmetic diverges "
+                  "from the planned figures above. The job is the authority and the "
+                  "planned figures are an estimate, so which one is right is Ted's "
+                  "call, not this script's. Stopping.", flush=True)
+            sys.exit(3)
+
     gb = n_mc_total * (X_rna.shape[1] + X_atac.shape[1]) * 4 / 1024**3
     _log(f"allocating {n_mc_total:,} x {X_rna.shape[1]:,} (RNA) and "
          f"{n_mc_total:,} x {X_atac.shape[1]:,} (ATAC) float32 = {gb:.1f} GB")
@@ -733,16 +1024,38 @@ def main():
         print(f"  groups dropped   : {len(dropped)}"
               + (f" {[d['group'] for d in dropped]}" if dropped else ""))
         print(f"  metacells        : {n_mc_total:,}")
+        if cap_record["cap"] is not None:
+            print(f"  A4 cap           : {cap_record['cap']:,} "
+                  f"(rule {cap_record['rule']}, computed from this job's counts)")
+            print(f"  uncapped total   : {cap_record['n_uncapped_total']:,}")
+            print(f"  groups reduced   : {cap_record['n_groups_reduced']} "
+                  f"strictly reduced; {cap_record['n_groups_at_cap']} now sit AT the cap")
+        if exclusions:
+            for e in exclusions:
+                print(f"  excluded {e['key']}={','.join(e['values'])}: "
+                      f"RNA {e['n_rna']:,}, ATAC {e['n_atac']:,} cells")
         print(f"  dense output     : {gb:.1f} GB")
         print(f"  + sparse inputs  : "
               f"{(X_rna.data.nbytes + X_rna.indices.nbytes + X_atac.data.nbytes + X_atac.indices.nbytes)/1024**3:.1f} GB")
         print(f"  -> request --mem at least {int(gb*1.35 + 14)}G")
         print()
-        print("  per group: name, rna_cells, atac_cells, metacells, indep_equiv")
-        for g, ir, ia, mem_r, _ in plan:
-            base = min(len(ir), len(ia)) / max(k_r, k_a)
-            print(f"    {g:<26} {len(ir):>7,} {len(ia):>7,} "
-                  f"{mem_r.shape[0]:>6,} {int(max(1, base)):>6}")
+        if cap_record["cap"] is not None:
+            print("  per group: name, rna_cells, atac_cells, metacells, "
+                  "uncapped, capped?, indep_equiv")
+            by_g = {x["group"]: x for x in sizes}
+            for g, ir, ia, mem_r, _ in plan:
+                base = min(len(ir), len(ia)) / max(k_r, k_a)
+                x = by_g[g]
+                print(f"    {g:<26} {len(ir):>7,} {len(ia):>7,} "
+                      f"{mem_r.shape[0]:>6,} {x['n_mc_uncapped']:>8,} "
+                      f"{'CAP' if x['was_capped'] else '-':>7} "
+                      f"{int(max(1, base)):>6}")
+        else:
+            print("  per group: name, rna_cells, atac_cells, metacells, indep_equiv")
+            for g, ir, ia, mem_r, _ in plan:
+                base = min(len(ir), len(ia)) / max(k_r, k_a)
+                print(f"    {g:<26} {len(ir):>7,} {len(ia):>7,} "
+                      f"{mem_r.shape[0]:>6,} {int(max(1, base)):>6}")
         return
 
     M_rna = np.empty((n_mc_total, X_rna.shape[1]), dtype=np.float32)
@@ -797,6 +1110,8 @@ def main():
         "latent_source_rna": latent_source["RNA"],
         "latent_source_atac": latent_source["ATAC"],
         "rna_qc_filter": json.dumps(qc_record) if qc_record else "none",
+        "exclusions": json.dumps(exclusions) if exclusions else "none",
+        "cap": json.dumps(cap_record),
         "input_sha256": json.dumps(input_sha256)})
     if args.out.exists():
         sys.exit(f"ERROR: {args.out} exists; refusing to overwrite")
@@ -813,6 +1128,10 @@ def main():
             args, plan, anchors_by_group, rna, atac, X_rna, X_atac, names)
         _log(f"membership: {membership}")
 
+    purity = None
+    if args.purity_out is not None:
+        purity = write_purity(args, plan, names, rna, atac)
+
     if args.diagnostics:
         stem = str(args.diagnostics)
         payload = {"params": {k: (str(v) if isinstance(v, Path) else v)
@@ -825,6 +1144,9 @@ def main():
                    "group_key_rna": gk_rna, "group_key_atac": gk_atac,
                    "latent_source": latent_source,
                    "rna_qc_filter": qc_record,
+                   "exclusions": exclusions,
+                   "cap": cap_record,
+                   "purity": purity,
                    "input_sha256": input_sha256,
                    "membership": membership}
         with open(f"{stem}.json", "w") as fh:
