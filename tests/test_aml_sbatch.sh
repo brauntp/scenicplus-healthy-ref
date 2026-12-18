@@ -120,6 +120,22 @@ expect 0 aml_pairing_run bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbat
 expect 0 aml_pairing_outputs "$PY" "$SRC/tests/check_aml_sbatch_outputs.py" "$RD"
 expect_nz aml_pairing_no_overwrite "refusing to overwrite" bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' run"
 
+echo "== qc on the paired object: lineage grouping + per-patient report ==" | tee -a "$LOG"
+# an annotation whose Gene column holds the fixture's v44 symbols, so the
+# end-to-end symbol check has something real to match against
+ANN="$RUN/genome_annotation.tsv"
+printf 'Chromosome\tStart\tEnd\tStrand\tGene\tTranscription_Start_Site\n' > "$ANN"
+for i in $(seq 0 149); do printf 'chr1\t%d\t%d\t+\tSYM%d\t%d\n' "$((i*1000))" "$((i*1000+500))" "$i" "$((i*1000))" >> "$ANN"; done
+cat >> "$CODE/config/aml.fixture.env" <<EOF
+EXPECT_METACELLS=260
+DAR_UNMAPPED_GROUP_NAME=unclassified_by_healthy_ref
+GENOME_ANNOTATION_TSV=$ANN
+GENOME_ANNOTATION_SHA256=$(sha256sum "$ANN" | cut -d' ' -f1)
+EOF
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfg4 )
+expect 0 aml_qc_paired bash -c "cd '$RD' && bash '$CODE/slurm/aml_qc_paired.sbatch'"
+expect 0 aml_qc_paired_outputs "$PY" "$SRC/tests/check_aml_qc_sbatch.py" "$RD"
+
 echo "== A6 part (b): characterize_dropped and its cross-check gate ==" | tee -a "$LOG"
 # a per-peak audit CSV over the fixture peaks, and a marker bound to its sha256
 DBL="$RD/01_db_audit_local"; mkdir -p "$DBL"
