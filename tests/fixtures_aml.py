@@ -90,7 +90,19 @@ def build(which):
 obs_r, Zr = build("rna")
 obs_a, Za = build("atac")
 Xr = (rng.poisson(1.0, size=(len(obs_r), NG))).astype(np.int32)
-Xa = (rng.poisson(0.6, size=(len(obs_a), NP))).clip(0, 4).astype(np.int32)
+# Each LINEAGE gets its own block of accessible peaks, so one-vs-rest DARs
+# actually exist. Without this the ATAC matrix is structureless and a DAR test
+# would pass trivially by finding nothing.
+Xa = (rng.poisson(0.25, size=(len(obs_a), NP))).clip(0, 4).astype(np.int32)
+_lin_of = {"HSC": "HSPC", "CD14_Mono_1": "Granulocyte_Monocyte", "GMP": "Granulocyte_Monocyte",
+           "B": "B_lymphoid", "MadeUpGranja": "unmapped"}
+_al = obs_a["granja_predicted_celltype"].to_numpy()
+_lins = sorted({_lin_of[x] for x in _al})
+for _i, _lin in enumerate(_lins):
+    _rows = np.flatnonzero(np.array([_lin_of[x] == _lin for x in _al]))
+    _cols = np.arange(_i * 60, _i * 60 + 60)
+    Xa[np.ix_(_rows, _cols)] = (rng.poisson(3.0, size=(len(_rows), len(_cols)))
+                                .clip(0, 4).astype(np.int32))
 genes = pd.DataFrame(index=[f"G{i}" for i in range(NG)])
 peaks = pd.DataFrame(index=[f"chr1:{i*1000}-{i*1000+500}" for i in range(NP)])
 

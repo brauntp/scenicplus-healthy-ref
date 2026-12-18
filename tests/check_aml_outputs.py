@@ -133,5 +133,27 @@ check("qc: absent markers are listed BY NAME, not silently dropped (A10 B)",
 check("qc: purity quantiles reported",
       "purity" in qc["checks"] and "rna_label_purity" in qc["checks"]["purity"]["quantiles"])
 
+# -- DARs: lineage groups, per-patient independence, composition --------------
+comp = pd.read_csv(RUN / "dar" / "composition.tsv", sep="\t", index_col=0)
+dgc = pd.read_csv(RUN / "capped" / "diag.csv")
+ovs = dgc.set_index(dgc.columns[0])["effective_oversample"].astype(float)
+pat_cols = [c for c in comp.columns if c in set(ovs.index)]
+check("dar: the merged unclassified group is a real DAR group",
+      "unclassified_by_healthy_ref" in comp.index, str(list(comp.index)))
+for g in comp.index:
+    by_hand = int(max(1, sum(comp.loc[g, p] / ovs[p] for p in pat_cols)))
+    check(f"dar: independence for {g} is the per-patient sum",
+          int(comp.loc[g, "independent_equiv"]) == by_hand,
+          f"script {comp.loc[g,'independent_equiv']} vs by hand {by_hand}")
+check("dar: composition reports the top patient's share",
+      bool(((comp["top_patient_share"] >= 0) & (comp["top_patient_share"] <= 1)).all()))
+check("dar: per-patient columns sum to n_metacells",
+      bool((comp[pat_cols].sum(axis=1) == comp["n_metacells"]).all()))
+beds = sorted((RUN / "dar" / "DARs_lineage").glob("*.bed"))
+check("dar: one BED per kept group", len(beds) == len(comp), f"{len(beds)} beds")
+check("dar: every BED is non-empty",
+      all(b.stat().st_size > 0 for b in beds),
+      str({b.name: b.stat().st_size for b in beds}))
+
 print(f"\n{len(fails)} assertion(s) failed" if fails else "\nall assertions passed")
 sys.exit(1 if fails else 0)

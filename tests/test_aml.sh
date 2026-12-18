@@ -94,6 +94,32 @@ expect_nz qc_rejects_foreign_group_tsv "does not describe this object" \
     --group-tsv "$RUN/uncapped/purity.tsv" --group-tsv-key atac_top_lineage \
     --group-key majority_lineage --out "$RUN/qc_bad" --no-plot
 
+echo "== DAR region sets: lineage groups and per-patient independence ==" | tee -a "$LOG"
+expect 0 dar_dryrun "$PY" "$SRC/01_cistopic/region_sets_from_metacells.py" \
+    --h5mu "$O/ACC_GEX.h5mu" --group-tsv "$O/purity.tsv" \
+    --group-tsv-key atac_top_lineage \
+    --merge-values "unmapped,not_comparable=unclassified_by_healthy_ref" \
+    --patient-key patient_id --indep-by-patient --diagnostics "$O/diag.csv" \
+    --composition-out "$RUN/dar/composition.tsv" --out-dir "$RUN/dar" \
+    --family DARs_lineage --min-independent 5 --dry-run
+expect 0 dar_write "$PY" "$SRC/01_cistopic/region_sets_from_metacells.py" \
+    --h5mu "$O/ACC_GEX.h5mu" --group-tsv "$O/purity.tsv" \
+    --group-tsv-key atac_top_lineage \
+    --merge-values "unmapped,not_comparable=unclassified_by_healthy_ref" \
+    --patient-key patient_id --indep-by-patient --diagnostics "$O/diag.csv" \
+    --composition-out "$RUN/dar/composition.tsv" --out-dir "$RUN/dar" \
+    --family DARs_lineage --min-independent 5
+# --indep-by-patient must refuse rather than fall back to a raw metacell count
+expect_nz dar_indep_needs_patient_key "needs --patient-key" \
+    "$PY" "$SRC/01_cistopic/region_sets_from_metacells.py" \
+    --h5mu "$O/ACC_GEX.h5mu" --group-tsv "$O/purity.tsv" \
+    --group-tsv-key atac_top_lineage --indep-by-patient \
+    --out-dir "$RUN/dar_bad" --dry-run
+expect_nz dar_rejects_foreign_group_tsv "does not describe this object" \
+    "$PY" "$SRC/01_cistopic/region_sets_from_metacells.py" \
+    --h5mu "$O/ACC_GEX.h5mu" --group-tsv "$RUN/uncapped/purity.tsv" \
+    --group-tsv-key atac_top_lineage --out-dir "$RUN/dar_bad2" --dry-run
+
 echo "== assertions on the written outputs ==" | tee -a "$LOG"
 expect 0 assertions "$PY" "$SRC/tests/check_aml_outputs.py" "$RUN"
 

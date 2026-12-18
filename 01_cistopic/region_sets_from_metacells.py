@@ -189,7 +189,9 @@ def _build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--h5mu", type=Path, required=True)
     ap.add_argument("--modality", default="scATAC")
-    ap.add_argument("--group-key", required=True)
+    ap.add_argument("--group-key", default=None,
+                    help="obs column holding the group label. Required unless "
+                         "--group-tsv supplies the label instead.")
     ap.add_argument("--out-dir", type=Path, required=True,
                     help="PARENT region-set directory; a 'DARs_cell_type' "
                          "subdirectory is created inside it, because SCENIC+ "
@@ -238,6 +240,34 @@ def _build_parser():
                          "first run for a new object.")
     ap.add_argument("--dry-run", action="store_true",
                     help="report groups, counts and footprint; write nothing")
+    am = ap.add_argument_group("AML additions (optional; absent = build-2 behaviour)")
+    am.add_argument("--group-tsv", type=Path, default=None,
+                    help="TSV carrying a per-metacell label (the pairing job's purity "
+                         "table). Used INSTEAD of --group-key. Its metacell set must be "
+                         "EXACTLY this object's, so a table from another run is refused.")
+    am.add_argument("--group-tsv-key", default=None,
+                    help="column of --group-tsv to group on, e.g. atac_top_lineage")
+    am.add_argument("--group-tsv-id-col", default="metacell")
+    am.add_argument("--merge-values", action="append", default=[], metavar="V1,V2=NAME",
+                    help="merge these label values into one group NAME (A7: the "
+                         "'unmapped'/'not_comparable' metacells become one explicit "
+                         "group rather than being dropped). Repeatable.")
+    am.add_argument("--patient-key", default=None,
+                    help="obs column holding the patient (the PAIRING group)")
+    am.add_argument("--indep-by-patient", action="store_true",
+                    help="A4/A7 (Ted, 2026-12-17): compute a group's independent "
+                         "observations as SUM over patients of "
+                         "n_metacells(patient, group) / oversample(patient). Needed "
+                         "when the DAR group (lineage) differs from the pairing group "
+                         "(patient), so independent_metacell_equiv has no row for it. "
+                         "Exact rather than approximate: within a patient metacells "
+                         "overlap by the oversample factor, across patients no cells "
+                         "are shared, so the per-patient terms add. Reduces to the "
+                         "build-2 number on a one-group-per-patient object. Requires "
+                         "--patient-key and --diagnostics.")
+    am.add_argument("--composition-out", type=Path, default=None,
+                    help="write per-group x per-patient metacell counts here "
+                         "(A10: a group carried by one patient is visible, never dropped)")
     ap.add_argument("--self-test", action="store_true",
                     help="verify the help text's worked example against the "
                          "code's own arithmetic, then exit")
@@ -294,11 +324,52 @@ def main():
         sys.exit(f"ERROR: modality '{args.modality}' not in "
                  f"{list(md.mod)}")
     A = md[args.modality]
-    if args.group_key not in A.obs.columns:
-        sys.exit(f"ERROR: '{args.group_key}' not in {args.modality}.obs "
-                 f"(have: {list(A.obs.columns)})")
+    import pandas as _pd
+    merged_record = {}
+    if args.group_key is None and args.group_tsv is None:
+        sys.exit("ERROR: pass --group-key (an obs column) or --group-tsv with "
+                 "--group-tsv-key (a per-metacell label table)")
+    if args.group_tsv is not None:
+        if args.group_tsv_key is None:
+            sys.exit("ERROR: --group-tsv needs --group-tsv-key")
+        gt = _pd.read_csv(args.group_tsv, sep="\t", dtype=str)
+        for c in (args.group_tsv_id_col, args.group_tsv_key):
+            if c not in gt.columns:
+                sys.exit(f"ERROR: --group-tsv has no column {c!r} "
+                         f"(have: {list(gt.columns)})")
+        if gt[args.group_tsv_id_col].duplicated().any():
+            sys.exit(f"ERROR: --group-tsv has duplicate {args.group_tsv_id_col} rows")
+        want = list(A.obs_names.astype(str))
+        have = set(gt[args.group_tsv_id_col])
+        n_missing = sum(1 for m in want if m not in have)
+        n_extra = len(have - set(want))
+        if n_missing or n_extra:
+            sys.exit(f"ERROR: --group-tsv does not describe this object "
+                     f"({n_missing} metacells missing, {n_extra} extra). "
+                     "Refusing to join a table from another run.")
+        labels = (gt.set_index(args.group_tsv_id_col)[args.group_tsv_key]
+                    .reindex(want).astype(str).str.strip().to_numpy())
+        for spec in args.merge_values:
+            if "=" not in spec:
+                sys.exit(f"ERROR: --merge-values wants V1,V2=NAME; got {spec!r}")
+            raw, name = spec.rsplit("=", 1)
+            vals = [v.strip() for v in raw.split(",") if v.strip()]
+            hit = np.isin(labels, vals)
+            labels = np.where(hit, name, labels)
+            merged_record[name] = {"from": vals, "n_metacells": int(hit.sum())}
+            print(f"  merged {vals} -> {name!r}: {int(hit.sum()):,} metacells")
+    else:
+        if args.group_key not in A.obs.columns:
+            sys.exit(f"ERROR: '{args.group_key}' not in {args.modality}.obs "
+                     f"(have: {list(A.obs.columns)})")
+        labels = A.obs[args.group_key].astype(str).to_numpy()
 
-    labels = A.obs[args.group_key].astype(str).to_numpy()
+    patients = None
+    if args.patient_key is not None:
+        if args.patient_key not in A.obs.columns:
+            sys.exit(f"ERROR: --patient-key {args.patient_key!r} not in "
+                     f"{args.modality}.obs (have: {list(A.obs.columns)})")
+        patients = A.obs[args.patient_key].astype(str).to_numpy()
     n_mc, n_reg = A.shape
     groups, counts = np.unique(labels, return_counts=True)
 
@@ -315,7 +386,60 @@ def main():
     # number (Pro-Monocyte: floor(22/8)=2 vs the diagnostics' 1).
     indep_src = None
     indep_map = {}
-    if args.diagnostics is not None:
+    if args.indep_by_patient:
+        # APPROVED (Ted, 2026-12-17). The build-2 definition of a group's
+        # independent observations is min(n_rna, n_atac)/k, which equals
+        # n_metacells / oversample. Partitioned by patient that is EXACT, not an
+        # approximation: within a patient metacells overlap by the oversample
+        # factor, and across patients no cells are shared at all, so the terms add.
+        # The divisor is the patient's ORIGINAL effective_oversample. Using the
+        # post-cap ratio instead would hand a capped patient back its full
+        # independence and overstate the evidence.
+        if args.patient_key is None or args.diagnostics is None:
+            sys.exit("ERROR: --indep-by-patient needs --patient-key and --diagnostics")
+        if not args.diagnostics.exists():
+            sys.exit(f"ERROR: --diagnostics {args.diagnostics} not found")
+        dg = _pd.read_csv(args.diagnostics)
+        kc = "group" if "group" in dg.columns else dg.columns[0]
+        if "effective_oversample" not in dg.columns:
+            sys.exit("ERROR: --diagnostics has no effective_oversample column -- "
+                     "is it the pairing job's diagnostics CSV?")
+        dg[kc] = dg[kc].astype(str)
+        ovs_by_patient = dg.set_index(kc)["effective_oversample"].astype(float).to_dict()
+        miss = sorted(set(patients) - set(ovs_by_patient))
+        if miss:
+            sys.exit(f"ERROR: --diagnostics has no row for patients {miss}. "
+                     "It does not describe this object. Refusing to guess.")
+        bad_ovs = {p: o for p, o in ovs_by_patient.items() if not o or o < 1.0}
+        if bad_ovs:
+            sys.exit(f"ERROR: effective_oversample < 1 for {bad_ovs} -- refusing "
+                     "to inflate independence by dividing by it.")
+        cross = _pd.crosstab(_pd.Series(labels, name="group"),
+                             _pd.Series(patients, name="patient"))
+        contrib = cross.div(_pd.Series(ovs_by_patient).reindex(cross.columns), axis=1)
+        indep_map = {str(g): int(max(1, np.floor(v)))
+                     for g, v in contrib.sum(axis=1).items()}
+        missing = [g for g in groups if g not in indep_map]
+        if missing:
+            sys.exit(f"ERROR: no independence figure for groups {missing}")
+        indep = np.array([indep_map[g] for g in groups], dtype=int)
+        indep_src = ("sum over patients of metacells/oversample "
+                     f"(per-patient, from {args.diagnostics.name})")
+        ovs = None
+        if args.composition_out is not None:
+            comp = cross.copy()
+            comp.insert(0, "n_metacells", cross.sum(axis=1))
+            comp.insert(1, "n_patients", (cross > 0).sum(axis=1))
+            comp.insert(2, "top_patient", cross.idxmax(axis=1))
+            comp.insert(3, "top_patient_share",
+                        (cross.max(axis=1) / cross.sum(axis=1)).round(4))
+            comp.insert(4, "independent_equiv",
+                        [indep_map[str(g)] for g in cross.index])
+            args.composition_out.parent.mkdir(parents=True, exist_ok=True)
+            comp.to_csv(args.composition_out, sep="\t")
+            print(f"  composition     : {args.composition_out} "
+                  f"({len(comp)} groups x {cross.shape[1]} patients)")
+    elif args.diagnostics is not None:
         if not args.diagnostics.exists():
             sys.exit(f"ERROR: --diagnostics {args.diagnostics} not found")
         import csv as _csv
