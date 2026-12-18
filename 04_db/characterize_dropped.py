@@ -78,8 +78,14 @@ def _read_categorical(grp, key):
     return _strings(g)
 
 
-def stream_stats(path, groups, n_var):
-    """Per-peak sum, nonzero count, and per-group sum -- one pass, blocked."""
+def stream_stats(path, groupings, n_var):
+    """Per-peak sum, nonzero count, and per-group sum -- one pass, blocked.
+
+    `groupings` is a LIST of per-cell label arrays. Every grouping is accumulated
+    in the SAME pass: A6's AML addition reads specificity by cell type and again
+    by patient, and a second pass over a 565,842-peak matrix to get the second
+    reading would double the I/O for nothing.
+    """
     with h5py.File(path, "r") as f:
         X = f["X"]
         if not isinstance(X, h5py.Group) or "indptr" not in X:
@@ -92,14 +98,18 @@ def stream_stats(path, groups, n_var):
                      "(cells x peaks). A csc object would need a column pass.")
         indptr = X["indptr"][:]
         n_obs = len(indptr) - 1
-        uniq = np.unique(groups)
-        gi = {g: i for i, g in enumerate(uniq)}
-        gcode = np.array([gi[g] for g in groups], dtype=np.int32)
+        uniqs, gcodes, gsums, gns = [], [], [], []
+        for g_arr in groupings:
+            u = np.unique(g_arr)
+            gi = {g: i for i, g in enumerate(u)}
+            code = np.array([gi[g] for g in g_arr], dtype=np.int32)
+            uniqs.append(u)
+            gcodes.append(code)
+            gsums.append(np.zeros((len(u), n_var), dtype=np.float64))
+            gns.append(np.bincount(code, minlength=len(u)).astype(np.float64))
 
         tot = np.zeros(n_var, dtype=np.float64)
         nz = np.zeros(n_var, dtype=np.int64)
-        gsum = np.zeros((len(uniq), n_var), dtype=np.float64)
-        gn = np.bincount(gcode, minlength=len(uniq)).astype(np.float64)
 
         for i0 in range(0, n_obs, BLOCK):
             i1 = min(i0 + BLOCK, n_obs)
@@ -113,13 +123,14 @@ def stream_stats(path, groups, n_var):
             np.add.at(tot, cols, vals)
             np.add.at(nz, cols, 1)
             # per-group accumulation, one group at a time to keep it vectorised
-            gr = gcode[rows]
-            for gcode_i in np.unique(gr):
-                m = gr == gcode_i
-                np.add.at(gsum[gcode_i], cols[m], vals[m])
+            for code, gsum_k in zip(gcodes, gsums):
+                gr = code[rows]
+                for gcode_i in np.unique(gr):
+                    m = gr == gcode_i
+                    np.add.at(gsum_k[gcode_i], cols[m], vals[m])
             if (i0 // BLOCK) % 10 == 0:
                 print(f"  ... {i1:,}/{n_obs:,} cells", flush=True)
-    return tot, nz, gsum, gn, uniq, n_obs
+    return tot, nz, gsums, gns, uniqs, n_obs
 
 
 def main():
@@ -145,6 +156,13 @@ def main():
                          "only warned and counted absent peaks as dropped).")
     ap.add_argument("--out", type=Path, required=True, help="output prefix")
     ap.add_argument("--no-plot", action="store_true")
+    ap.add_argument("--group-key-2", default=None,
+                    help="A6 AML addition (Ted, 2026-12-17): a SECOND obs column "
+                         "(patient_id) to read specificity by, reported beside the "
+                         "cell-type reading, to show whether dropped peaks are "
+                         "disproportionately patient-restricted. Must be present in "
+                         "the .h5ad obs. If the two readings disagree on the verdict "
+                         "the script says so and defers -- A6 sends that back to Ted.")
     args = ap.parse_args()
 
     for p in (args.atac, args.per_peak):
@@ -254,16 +272,37 @@ def main():
     print(f"[peaks] {len(peaks):,} total | representable {rep.sum():,} "
           f"({rep.mean():.2%}) | dropped {(~rep).sum():,}")
 
+    groupings = [groups]
+    group_names = [args.group_key]
+    if args.group_key_2 is not None:
+        with h5py.File(args.atac, "r") as f:
+            obs2 = f["obs"]
+            if args.group_key_2 not in obs2:
+                sys.exit(f"ERROR: --group-key-2 '{args.group_key_2}' not in "
+                         f"{args.atac} obs")
+            g2 = _read_categorical(obs2, args.group_key_2)
+        if len(g2) != len(groups):
+            sys.exit(f"ERROR: --group-key-2 has {len(g2):,} rows, the first "
+                     f"grouping has {len(groups):,}")
+        groupings.append(np.asarray(g2).astype(str))
+        group_names.append(args.group_key_2)
+        print(f"[labels] second reading by '{args.group_key_2}': "
+              f"{len(np.unique(groupings[1])):,} groups")
+
     # ---- one streaming pass -------------------------------------------------
     print("[scan] streaming the sparse matrix in row blocks")
-    tot, nz, gsum, gn, uniq, n_obs = stream_stats(args.atac, groups, len(peaks))
+    tot, nz, gsums, gns, uniqs, n_obs = stream_stats(args.atac, groupings, len(peaks))
 
     prevalence = nz / n_obs
     strength = tot / n_obs
-    gmean = gsum / gn[:, None]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        overall = gmean.mean(0)
-        specificity = np.where(overall > 0, gmean.max(0) / overall, np.nan)
+    specificities = []
+    for gsum_k, gn_k in zip(gsums, gns):
+        gmean_k = gsum_k / gn_k[:, None]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            overall_k = gmean_k.mean(0)
+            specificities.append(np.where(overall_k > 0,
+                                          gmean_k.max(0) / overall_k, np.nan))
+    specificity = specificities[0]
 
     def summarize(mask, label):
         return dict(label=label, n=int(mask.sum()),
@@ -299,6 +338,33 @@ def main():
               f"{res[nm]['p']:>12.2e}")
     print("\neffect is rank-biserial: positive means DROPPED peaks score higher")
 
+    # ---- A6 AML addition: the same reading, by patient ----------------------
+    if len(specificities) > 1:
+        spec2 = specificities[1]
+        a2, b2 = spec2[rep], spec2[~rep]
+        ok_a2, ok_b2 = a2[np.isfinite(a2)], b2[np.isfinite(b2)]
+        u2 = mannwhitneyu(ok_b2, ok_a2, alternative="two-sided")
+        rb2 = 2 * u2.statistic / (len(ok_a2) * len(ok_b2)) - 1
+        res[f"specificity_by_{group_names[1]}"] = dict(
+            p=float(u2.pvalue), effect_dropped_higher=float(rb2),
+            median_representable=float(np.nanmedian(spec2[rep])),
+            median_dropped=float(np.nanmedian(spec2[~rep])),
+            n_groups=int(len(uniqs[1])))
+        e1 = res["specificity"]["effect_dropped_higher"]
+        print()
+        print(f"{'specificity by ' + group_names[1]:<16}"
+              f"{np.nanmedian(spec2[rep]):>16.4f}{np.nanmedian(spec2[~rep]):>12.4f}"
+              f"{rb2:>+10.3f}{u2.pvalue:>12.2e}")
+        print(f"  (by {group_names[0]}: {e1:+.3f} | by {group_names[1]}: {rb2:+.3f})")
+        agree = (e1 > 0) == (rb2 > 0)
+        res["specificity_readings_agree"] = bool(agree)
+        if agree:
+            print("  the two readings agree in direction.")
+        else:
+            print("  THE TWO READINGS DISAGREE IN DIRECTION. A6 does not decide this")
+            print("  case: which reading governs is Ted's call. Reporting both and")
+            print("  taking no verdict from the second one.")
+
     spec_e = res["specificity"]["effect_dropped_higher"]
     prev_e = res["prevalence"]["effect_dropped_higher"]
     print("-" * 74)
@@ -323,7 +389,9 @@ def main():
     print("-" * 74)
 
     out = {"n_peaks": int(len(peaks)), "n_cells": int(n_obs),
-           "n_groups": int(len(uniq)),
+           "n_groups": int(len(uniqs[0])),
+           "group_keys": group_names,
+           "n_groups_per_key": [int(len(u)) for u in uniqs],
            "representable": kept, "dropped": drop, "tests": res,
            "verdict": verdict, "rationale": why}
     Path(f"{args.out}.summary.json").write_text(json.dumps(out, indent=2))

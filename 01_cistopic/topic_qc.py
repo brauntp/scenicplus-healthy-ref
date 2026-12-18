@@ -64,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--f1-specimen", type=float, required=True, help="TOPIC_QC_F1_SPECIMEN")
     ap.add_argument("--f2-rho", type=float, required=True, help="TOPIC_QC_F2_RHO")
     ap.add_argument("--f3-emulsion", type=float, required=True, help="TOPIC_QC_F3_EMULSION")
+    ap.add_argument("--patient-col", default=None,
+                    help="AML (A7): covariate column holding the patient. Adds "
+                         "AML_top_patient / AML_top_patient_share / "
+                         "AML_n_patients_90pct and a per-patient composition table. "
+                         "REPORTED ONLY: it never contributes to any_flag, because a "
+                         "patient-restricted program is a target of this run.")
+    ap.add_argument("--patient-share", type=float, default=None,
+                    help="threshold for the reported AML_patient_dominated column "
+                         "(TOPIC_PATIENT_DOMINANCE_FLAG). Never excludes a topic.")
     ap.add_argument("--out-dir", required=True, help="created; must not exist")
     return ap
 
@@ -118,7 +127,7 @@ def spearman_rows(W, x):
 
 def compute_flags(topics, W, cov, labels, f1: float, f2: float, f3: float,
                   sample_col="Sample", emulsion_col="Emulsion", nfrags_col="nFrags",
-                  tss_col="TSSEnrichment"):
+                  tss_col="TSSEnrichment", patient_col=None, patient_share=None):
     """topics: names; W: topics x cells (model order); cov: covariates aligned to
     the same cells; labels: per-cell label aligned likewise.
     -> (flags DataFrame, {name: composition DataFrame})"""
@@ -153,6 +162,23 @@ def compute_flags(topics, W, cov, labels, f1: float, f2: float, f3: float,
         "F3_top_emulsion_share": e_sh.max(axis=1).values,
         "top_celltypes": top3,
     })
+    # -- AML addition (A7, Ted 2026-12-17): patient dominance is REPORTED ------
+    # A patient-restricted program is a TARGET of this run, not an artefact, so
+    # this share never joins `fl` below and so can never raise any_flag. The
+    # column exists to be read; Ted decides exclusions, as the header states.
+    p_sh = None
+    if patient_col is not None:
+        p_sh = weight_shares(W, cov[patient_col].to_numpy())
+        p_sh.index = list(topics)
+        df["AML_top_patient"] = p_sh.idxmax(axis=1).values
+        df["AML_top_patient_share"] = p_sh.max(axis=1).values
+        df["AML_n_patients_90pct"] = [
+            int((p_sh.loc[t].sort_values(ascending=False).cumsum() < 0.90).sum() + 1)
+            for t in topics]
+        if patient_share is not None:
+            # Reported as a column of its own. NOT added to `fl`.
+            df["AML_patient_dominated"] = df["AML_top_patient_share"] >= patient_share
+
     df["F1_specimen"] = df["F1_top_sample_share"] >= f1
     df["F2_depth_nFrags"] = df["F2_rho_log10_nFrags"].abs() >= f2
     df["F2_depth_TSS"] = df["F2_rho_TSSEnrichment"].abs() >= f2
@@ -160,7 +186,10 @@ def compute_flags(topics, W, cov, labels, f1: float, f2: float, f3: float,
     fl = ["F1_specimen", "F2_depth_nFrags", "F2_depth_TSS", "F3_emulsion"]
     df["any_flag"] = df[fl].any(axis=1)
     df["flags"] = df[fl].apply(lambda r: ",".join(c for c in fl if r[c]) or "-", axis=1)
-    return df, {"celltype": l_sh, "sample": s_sh, "emulsion": e_sh}
+    comps = {"celltype": l_sh, "sample": s_sh, "emulsion": e_sh}
+    if p_sh is not None:
+        comps["patient"] = p_sh
+    return df, comps
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +238,15 @@ def main() -> None:
     log.info("covariates and labels joined by exact cell name (%d cells)", len(cells))
 
     W = ct.to_numpy(dtype=float)
+    if args.patient_col is not None and args.patient_col not in cov:
+        die(f"--patient-col '{args.patient_col}' not in the covariates "
+            f"(have: {list(cov.columns)[:12]})")
     flags, comp = compute_flags(topics, W, cov, lab[args.labels_col].to_numpy(),
                                 args.f1_specimen, args.f2_rho, args.f3_emulsion,
                                 args.sample_col, args.emulsion_col, args.nfrags_col,
-                                args.tss_col)
+                                args.tss_col,
+                                patient_col=args.patient_col,
+                                patient_share=args.patient_share)
 
     from pycisTopic.topic_qc import compute_topic_metrics
     # VERIFIED (787ce42) compute_topic_metrics reads only cistopic_obj.selected_model
