@@ -77,6 +77,23 @@ for V in uncapped capped; do
         --out "$O/ACC_GEX.h5mu" --diagnostics "$O/diag"
 done
 
+echo "== qc_paired: lineage grouping and the per-patient report ==" | tee -a "$LOG"
+O="$RUN/capped"
+expect 0 qc_paired_aml "$PY" "$SRC/02_pair/qc_paired.py" --h5mu "$O/ACC_GEX.h5mu" \
+    --markers "$SRC/00_inspect/marker_tss_hg38.tsv" \
+    --group-tsv "$O/purity.tsv" --group-tsv-key atac_top_lineage \
+    --group-tsv-as majority_lineage \
+    --merge-values "unmapped,not_comparable=unclassified_by_healthy_ref" \
+    --group-key majority_lineage --patient-key patient_id \
+    --purity-tsv "$O/purity.tsv" --pairing-diagnostics "$O/diag.csv" \
+    --out "$RUN/qc" --no-plot
+# A group table from another run must never be joined by accident.
+expect_nz qc_rejects_foreign_group_tsv "does not describe this object" \
+    "$PY" "$SRC/02_pair/qc_paired.py" --h5mu "$O/ACC_GEX.h5mu" \
+    --markers "$SRC/00_inspect/marker_tss_hg38.tsv" \
+    --group-tsv "$RUN/uncapped/purity.tsv" --group-tsv-key atac_top_lineage \
+    --group-key majority_lineage --out "$RUN/qc_bad" --no-plot
+
 echo "== assertions on the written outputs ==" | tee -a "$LOG"
 expect 0 assertions "$PY" "$SRC/tests/check_aml_outputs.py" "$RUN"
 

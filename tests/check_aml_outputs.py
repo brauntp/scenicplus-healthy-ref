@@ -108,5 +108,30 @@ for v in ("uncapped", "capped"):
           diag[v]["membership"]["selfcheck"]["pass"],
           f"{diag[v]['membership']['selfcheck']['metacell_rows_checked']} rows re-aggregated")
 
+# -- qc_paired: per-patient report and the zero-marker guard -----------------
+pp = pd.read_csv(RUN / "qc_per_patient.tsv", sep="\t").set_index("patient")
+check("qc: per-patient row for all 5 patients", len(pp) == 5, str(len(pp)))
+check("qc: P4 is marked capped, 120 -> 60",
+      bool(pp.loc["P4", "was_capped"]) and int(pp.loc["P4", "n_metacells_uncapped"]) == 120
+      and int(pp.loc["P4", "n_metacells"]) == 60)
+check("qc: no other patient is marked capped",
+      int(pp["was_capped"].astype(str).str.lower().eq("true").sum()) == 1,
+      str(pp["was_capped"].tolist()))
+check("qc: per-patient cross-modal gap present and finite",
+      bool(pp["median_crossmodal_gap"].notna().all()))
+check("qc: P5's merged group became the explicit unclassified group",
+      pp.loc["P5", "top_lineage"] == "unclassified_by_healthy_ref",
+      str(pp.loc["P5", "top_lineage"]))
+qc = json.load(open(RUN / "qc.json"))
+check("qc: the merge is recorded with its source values",
+      qc["group_source"]["merged"]["unclassified_by_healthy_ref"]["from"]
+      == ["unmapped", "not_comparable"])
+msp = qc["checks"].get("marker_specificity", {})
+check("qc: absent markers are listed BY NAME, not silently dropped (A10 B)",
+      msp.get("n_markers_present") == 0 and len(msp.get("markers_absent") or []) == 66,
+      f"{msp.get('n_markers_present')} of {msp.get('n_markers_listed')} present")
+check("qc: purity quantiles reported",
+      "purity" in qc["checks"] and "rna_label_purity" in qc["checks"]["purity"]["quantiles"])
+
 print(f"\n{len(fails)} assertion(s) failed" if fails else "\nall assertions passed")
 sys.exit(1 if fails else 0)

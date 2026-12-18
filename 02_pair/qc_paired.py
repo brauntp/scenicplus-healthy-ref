@@ -101,6 +101,31 @@ def main():
     ap.add_argument("--expect-metacells", type=int, default=None)
     ap.add_argument("--out", type=Path, default=Path("qc_paired"))
     ap.add_argument("--no-plot", action="store_true")
+
+    # -- AML additions (SPEC_aml_scenicplus.md) -------------------------------
+    am = ap.add_argument_group("AML additions (optional; absent = build-2 behaviour)")
+    am.add_argument("--group-tsv", type=Path, default=None,
+                    help="TSV carrying a per-metacell label (the pairing job's purity "
+                         "table). Its metacell set must be EXACTLY the object's, so a "
+                         "table describing another run cannot be joined by accident.")
+    am.add_argument("--group-tsv-key", default=None,
+                    help="column of --group-tsv to use, e.g. atac_top_lineage")
+    am.add_argument("--group-tsv-id-col", default="metacell")
+    am.add_argument("--group-tsv-as", default="majority_lineage",
+                    help="name of the obs column the label is written to; pass it to "
+                         "--group-key to group on it (default: majority_lineage)")
+    am.add_argument("--merge-values", action="append", default=[], metavar="V1,V2=NAME",
+                    help="merge these label values into one group NAME (A7: the "
+                         "'unmapped'/'not_comparable' metacells become one explicit "
+                         "group rather than being dropped). Repeatable.")
+    am.add_argument("--patient-key", default=None,
+                    help="obs column holding the patient (A2: the pairing group). "
+                         "Enables the per-patient report.")
+    am.add_argument("--purity-tsv", type=Path, default=None,
+                    help="the pairing job's purity table, for the purity distribution")
+    am.add_argument("--pairing-diagnostics", type=Path, default=None,
+                    help="the pairing job's diagnostics CSV, for per-patient "
+                         "median_crossmodal_gap")
     args = ap.parse_args()
 
     if not args.h5mu.exists():
@@ -126,6 +151,46 @@ def main():
         sys.exit(f"ERROR: expected modalities scRNA and scATAC, found {list(md.mod)}")
     R, A = md["scRNA"], md["scATAC"]
     rep = {"file": str(args.h5mu), "checks": {}}
+
+    # -- AML: per-metacell label from the pairing purity table ----------------
+    # Written to a NEW obs column, so the patient column pairing wrote survives
+    # and both groupings are available in the same object.
+    if args.group_tsv is not None:
+        if args.group_tsv_key is None:
+            sys.exit("ERROR: --group-tsv needs --group-tsv-key")
+        gt = pd.read_csv(args.group_tsv, sep="\t", dtype=str)
+        for c in (args.group_tsv_id_col, args.group_tsv_key):
+            if c not in gt.columns:
+                sys.exit(f"ERROR: --group-tsv has no column {c!r} "
+                         f"(have: {list(gt.columns)})")
+        if gt[args.group_tsv_id_col].duplicated().any():
+            sys.exit(f"ERROR: --group-tsv has duplicate {args.group_tsv_id_col} rows")
+        want = list(R.obs_names.astype(str))
+        have = set(gt[args.group_tsv_id_col])
+        missing, extra = [m for m in want if m not in have], have - set(want)
+        if missing or extra:
+            sys.exit(f"ERROR: --group-tsv does not describe this object "
+                     f"({len(missing)} metacells missing, {len(extra)} extra). "
+                     "Refusing to join a table from another run.")
+        lab = gt.set_index(args.group_tsv_id_col)[args.group_tsv_key].reindex(want)
+        lab = lab.astype(str).str.strip().to_numpy()
+        merged = {}
+        for spec in args.merge_values:
+            if "=" not in spec:
+                sys.exit(f"ERROR: --merge-values wants V1,V2=NAME; got {spec!r}")
+            raw, name = spec.rsplit("=", 1)
+            vals = [v.strip() for v in raw.split(",") if v.strip()]
+            hit = np.isin(lab, vals)
+            lab = np.where(hit, name, lab)
+            merged[name] = {"from": vals, "n_metacells": int(hit.sum())}
+            _log(f"merged {vals} -> {name!r}: {int(hit.sum()):,} metacells")
+        R.obs[args.group_tsv_as] = lab
+        A.obs[args.group_tsv_as] = lab
+        rep["group_source"] = {"tsv": str(args.group_tsv), "column": args.group_tsv_key,
+                               "written_as": args.group_tsv_as, "merged": merged,
+                               "n_labels": int(len(set(lab)))}
+        _log(f"group label: {args.group_tsv_key} from {args.group_tsv.name} "
+             f"-> obs[{args.group_tsv_as!r}], {len(set(lab))} distinct")
 
     # ---------------------------------------------------------------- 1 STRUCTURE
     s = {"n_metacells_rna": int(R.shape[0]), "n_metacells_atac": int(A.shape[0]),
@@ -168,6 +233,69 @@ def main():
     rep["checks"]["structure"] = s
     _log(f"structure: {s['n_metacells_rna']:,} metacells, {s.get('n_groups')} groups, "
          f"obs_names identical={s['obs_names_identical']}")
+
+    # -- AML: per-patient report (A2/A4 reporting; nothing is filtered here) --
+    if args.patient_key is not None:
+        if args.patient_key not in R.obs.columns:
+            sys.exit(f"ERROR: --patient-key {args.patient_key!r} not in scRNA.obs "
+                     f"(have: {list(R.obs.columns)})")
+        pat = R.obs[args.patient_key].astype(str).to_numpy()
+        pp = pd.DataFrame({"patient": pat}).groupby("patient").size().rename("n_metacells")
+        tab = pp.to_frame()
+        if args.group_tsv is not None:
+            lin = R.obs[args.group_tsv_as].astype(str).to_numpy()
+            tab["n_lineages"] = (pd.DataFrame({"p": pat, "l": lin})
+                                 .groupby("p")["l"].nunique())
+            tab["top_lineage"] = (pd.DataFrame({"p": pat, "l": lin})
+                                  .groupby("p")["l"].agg(lambda x: x.value_counts().idxmax()))
+        if args.purity_tsv is not None:
+            pu = pd.read_csv(args.purity_tsv, sep="\t")
+            pu["patient"] = pu["group"].astype(str)
+            for c in ("rna_label_purity", "atac_label_purity",
+                      "rna_lineage_purity", "atac_lineage_purity"):
+                if c in pu.columns:
+                    tab[f"median_{c}"] = pu.groupby("patient")[c].median().round(4)
+            rep["checks"]["purity"] = {
+                "file": str(args.purity_tsv),
+                "lineage_agree_fraction": round(float(pu["lineage_agree"].mean()), 4),
+                "quantiles": {c: {str(q): round(float(pu[c].quantile(q)), 4)
+                                  for q in (0.05, 0.25, 0.5, 0.75, 0.95)}
+                              for c in ("rna_label_purity", "atac_label_purity",
+                                        "rna_lineage_purity", "atac_lineage_purity")
+                              if c in pu.columns}}
+        if args.pairing_diagnostics is not None:
+            dg = pd.read_csv(args.pairing_diagnostics)
+            kc = "group" if "group" in dg.columns else dg.columns[0]
+            if "median_crossmodal_gap" not in dg.columns:
+                sys.exit("ERROR: --pairing-diagnostics has no median_crossmodal_gap "
+                         "column -- is it the pairing job's diagnostics CSV?")
+            dg[kc] = dg[kc].astype(str)
+            miss = sorted(set(tab.index) - set(dg[kc]))
+            if miss:
+                sys.exit(f"ERROR: --pairing-diagnostics is missing patients {miss}. "
+                         "It does not describe this object. Refusing to guess.")
+            tab["median_crossmodal_gap"] = dg.set_index(kc)["median_crossmodal_gap"] \
+                                             .reindex(tab.index).round(6)
+            for c in ("n_metacells_uncapped", "was_capped"):
+                if c in dg.columns:
+                    tab[c] = dg.set_index(kc)[c].reindex(tab.index)
+        out_pp = Path(f"{args.out}_per_patient.tsv")
+        tab.sort_index().to_csv(out_pp, sep="\t")
+        gapcol = tab["median_crossmodal_gap"] if "median_crossmodal_gap" in tab else None
+        rep["checks"]["per_patient"] = {
+            "file": str(out_pp), "n_patients": int(len(tab)),
+            "metacells_min_median_max": [int(tab["n_metacells"].min()),
+                                         int(tab["n_metacells"].median()),
+                                         int(tab["n_metacells"].max())],
+            "largest_patient_share": round(float(tab["n_metacells"].max()
+                                                 / tab["n_metacells"].sum()), 4),
+            "worst_crossmodal_gap_patients":
+                (gapcol.sort_values(ascending=False).head(3).round(6).to_dict()
+                 if gapcol is not None else None)}
+        _log(f"per-patient: {len(tab)} patients, metacells "
+             f"{tab['n_metacells'].min():,}-{tab['n_metacells'].max():,}, "
+             f"largest share {rep['checks']['per_patient']['largest_patient_share']:.1%}"
+             f" -> {out_pp}")
 
     mk = pd.read_csv(args.markers, sep="\t")
     genes_present = [g for g in mk.gene.unique() if g in set(R.var_names)]
@@ -213,6 +341,12 @@ def main():
             "frac_within_listed": float(within.mean()) if len(ranks) else None,
             "median_rank": float(np.median(ranks)) if len(ranks) else None,
             "n_groups": int(s["n_groups"]),
+            # A10 B: every missing marker is reported BY NAME. The AML RNA is a
+            # 17,434-gene Flex panel (healthy: 34,112), so absence is a real
+            # possibility and must be visible rather than silently lowering n.
+            "n_markers_listed": int(mk.gene.nunique()),
+            "n_markers_present": int(len(genes_present)),
+            "markers_absent": sorted(set(mk.gene.unique()) - set(genes_present)),
             "detail": spec_rows}
         if len(ranks):
             _log(f"marker specificity: {(ranks==1).mean():.0%} rank-1, "
@@ -400,7 +534,22 @@ def main():
         L.append(f"- matches expected metacell count: **{st['metacells_as_expected']}**")
     L.append(f"- all-zero metacells: {st['rna_allzero_metacells']} RNA, "
              f"{st['atac_allzero_metacells']} ATAC")
-    if ms:
+    if ms and ms.get("frac_within_listed") is None:
+        # No marker gene is present in the object at all, so there is nothing to
+        # rank. A10 B requires missing markers to be REPORTED BY NAME rather than
+        # to take the control down, and the AML RNA is a 17,434-gene Flex panel
+        # against healthy's 34,112, so a missing marker is a live possibility
+        # rather than a theoretical one.
+        L += ["", "## 2. Marker specificity (tests the LABELS)", "",
+              f"**Not computed: {ms.get('n_markers_present', 0)} of "
+              f"{ms.get('n_markers_listed', 0)} marker genes are present in this "
+              "object.** This is reported, not passed: with no marker present the "
+              "label check has no evidence either way.", ""]
+        absent = ms.get("markers_absent") or []
+        L += (["Markers absent from the object:", ""]
+              + [f"- `{g}`" for g in absent[:40]]
+              + (["", f"...and {len(absent) - 40} more"] if len(absent) > 40 else []))
+    elif ms:
         L += ["", "## 2. Marker specificity (tests the LABELS)", "",
               f"Of {ms['n_tested']} marker-group pairs across {ms['n_groups']} groups: "
               f"**{ms['frac_within_listed']:.0%} correct** (the marked group ranks "
