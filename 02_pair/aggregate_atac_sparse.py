@@ -271,9 +271,12 @@ def write_purity(args, plan, names, rna, atac):
               == args.purity_rna_qc_pass)
         n_qc_excluded = int((~ok).sum())
         rl = np.where(ok, rl, None)
-        _log(f"purity: {n_qc_excluded:,} RNA cells are not "
+        _log(f"purity: {n_qc_excluded:,} of {ok.size:,} RNA cells in the object are not "
              f"{args.purity_rna_qc_key}=={args.purity_rna_qc_pass!r} and do not count "
-             "toward purity (they are still paired)")
+             "toward purity (they are still paired). The denominator is EVERY cell in "
+             "the RNA object, in scope or not: --exclude-obs-values marks cells "
+             "unlabelled rather than dropping them, so this count is NOT comparable "
+             "to one measured on the in-scope cells alone.")
 
     rows, row0 = [], 0
     for g, ir, ia, mem_r, mem_a in plan:
@@ -304,6 +307,10 @@ def write_purity(args, plan, names, rna, atac):
     summ = {"file": str(args.purity_out), "sha256": _sha256(args.purity_out),
             "n_metacells": int(len(df)),
             "rna_qc_key": args.purity_rna_qc_key,
+            # scope is recorded so the count can be compared to the right figure
+            "rna_qc_excluded": n_qc_excluded,
+            "rna_qc_denominator": int(rna.n_obs),
+            "rna_qc_denominator_scope": "all cells in the RNA object, in scope or not",
             "n_rna_cells_not_counted": n_qc_excluded,
             "lineage_agree_fraction": round(float(df["lineage_agree"].mean()), 6),
             "n_unmapped_rna_top": int((df["rna_top_lineage"] == "unmapped").sum()),
