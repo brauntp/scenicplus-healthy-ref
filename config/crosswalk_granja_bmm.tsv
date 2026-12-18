@@ -1,0 +1,50 @@
+side	label	lineage	n_cells
+bmm_broad	B	B_lymphoid	8391
+bmm_broad	CD4 Memory T	T	9022
+bmm_broad	CD8 Memory T	T	13912
+bmm_broad	Cycling Progenitor	HSPC	22498
+bmm_broad	Early Erythroid	Erythroid_MegE	4539
+bmm_broad	Early GMP	Granulocyte_Monocyte	104948
+bmm_broad	Early Lymphoid	B_lymphoid	34578
+bmm_broad	EoBasoMast Precursor	Baso_Eo_Mast	11667
+bmm_broad	HSC MPP	HSPC	96743
+bmm_broad	LMPP	HSPC	76211
+bmm_broad	Late Erythroid	Erythroid_MegE	317
+bmm_broad	Late GMP	Granulocyte_Monocyte	46131
+bmm_broad	MEP	Erythroid_MegE	29667
+bmm_broad	Megakaryocyte Precursor	Erythroid_MegE	11008
+bmm_broad	Monocyte	Granulocyte_Monocyte	156387
+bmm_broad	NK	NK	3854
+bmm_broad	Naive T	T	11832
+bmm_broad	Plasma Cell	B_lymphoid	785
+bmm_broad	Pre-B	B_lymphoid	159
+bmm_broad	Pro-B	B_lymphoid	652
+bmm_broad	Pro-Monocyte	Granulocyte_Monocyte	51833
+bmm_broad	Stromal	not_comparable	7294
+bmm_broad	cDC	cDC	55136
+bmm_broad	pDC	pDC	12881
+granja	B	B_lymphoid	2869
+granja	CD14_Mono_1	Granulocyte_Monocyte	13126
+granja	CD14_Mono_2	Granulocyte_Monocyte	60269
+granja	CD4_M	T	12468
+granja	CD4_N1	T	1052
+granja	CD4_N2	T	6657
+granja	CD8_CM	T	6491
+granja	CD8_EM	T	1045
+granja	CD8_N	T	58
+granja	CLP_1	B_lymphoid	5572
+granja	CLP_2	B_lymphoid	237
+granja	CMP_LMPP	HSPC	64098
+granja	Early_Baso	Baso_Eo_Mast	21393
+granja	Early_Eryth	Erythroid_MegE	12484
+granja	GMP	Granulocyte_Monocyte	41640
+granja	GMP_Neut	Granulocyte_Monocyte	38696
+granja	HSC	HSPC	11607
+granja	Late_Eryth	Erythroid_MegE	2922
+granja	NK	NK	2562
+granja	Plasma	B_lymphoid	935
+granja	Pre_B	B_lymphoid	40
+granja	Unknown_13	not_comparable	26
+granja	Unknown_26	not_comparable	130
+granja	cDC	cDC	5132
+granja	pDC	pDC	1507
