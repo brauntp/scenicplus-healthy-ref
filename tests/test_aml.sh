@@ -137,6 +137,23 @@ expect_nz dar_rejects_foreign_group_tsv "does not describe this object" \
     --h5mu "$O/ACC_GEX.h5mu" --group-tsv "$RUN/uncapped/purity.tsv" \
     --group-tsv-key atac_top_lineage --out-dir "$RUN/dar_bad2" --dry-run
 
+echo "== A10: patient support and within-patient correlation ==" | tee -a "$LOG"
+expect 0 a10_fixture "$PY" "$SRC/tests/fixtures_a10.py" "$RUN/a10"
+expect 0 a10_run "$PY" "$SRC/05_report/patient_support.py" \
+    --h5mu "$RUN/a10/ACC_GEX.h5mu" --patient-key patient_id \
+    --links "$RUN/a10/links.tsv" --auc-h5mu "$RUN/a10/AUCell_direct.h5mu" \
+    --out-prefix "$RUN/a10/a10"
+expect 0 a10_assertions "$PY" "$SRC/tests/check_a10.py" "$RUN/a10"
+# An AUC object whose metacells are not the paired object's must be refused,
+# never aligned by position.
+expect_nz a10_rejects_misaligned_auc "Refusing to align by position" \
+    "$PY" "$SRC/05_report/patient_support.py" --h5mu "$O/ACC_GEX.h5mu" \
+    --auc-h5mu "$RUN/a10/AUCell_direct.h5mu" --out-prefix "$RUN/a10/bad"
+# A link table naming features absent from the object must be refused too.
+expect_nz a10_rejects_foreign_links "Refusing to guess" \
+    "$PY" "$SRC/05_report/patient_support.py" --h5mu "$O/ACC_GEX.h5mu" \
+    --links "$RUN/a10/links.tsv" --out-prefix "$RUN/a10/bad2"
+
 echo "== assertions on the written outputs ==" | tee -a "$LOG"
 expect 0 assertions "$PY" "$SRC/tests/check_aml_outputs.py" "$RUN"
 
