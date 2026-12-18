@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# =============================================================================
+# tests/test_aml_sbatch.sh -- integration test for slurm/aml_pairing.sbatch
+# =============================================================================
+#   tests/test_aml_sbatch.sh <new run dir> <python env prefix>
+#
+# Runs the REAL sbatch script with bash (no SLURM) from a fixture RUN_DIR against
+# a fixture aml.env, so the SHELL layer is exercised and not just the python.
+# This test exists because the job scripts were the layer that was wrong: the
+# healthy pairing.sbatch references 11 config variables the AML config does not
+# define, and under `set -u` that is an unbound-variable death at submit time --
+# which bash -n cannot see.
+# =============================================================================
+set -uo pipefail
+RUN="${1:?usage: test_aml_sbatch.sh <new run dir> <python env prefix>}"
+ENVP="${2:?python env prefix}"
+[[ -e "$RUN" ]] && { echo "refusing: $RUN exists"; exit 2; }
+SRC="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$RUN"; RUN="$(cd "$RUN" && pwd)"
+PY="$ENVP/bin/python"
+LOG="$RUN/test_aml_sbatch.log"
+N_PASS=0; N_FAIL=0
+ok()  { echo "PASS  $*" | tee -a "$LOG"; N_PASS=$((N_PASS+1)); }
+bad() { echo "FAIL  $*" | tee -a "$LOG"; N_FAIL=$((N_FAIL+1)); }
+expect() { local want="$1" name="$2"; shift 2
+    "$@" > "$RUN/out_$name.txt" 2>&1; local rc=$?
+    if [[ "$rc" == "$want" ]]; then ok "$name (exit $rc)"
+    else bad "$name (exit $rc, wanted $want)"; tail -6 "$RUN/out_$name.txt"; fi; }
+expect_nz() { local name="$1" pat="$2"; shift 2
+    "$@" > "$RUN/out_$name.txt" 2>&1; local rc=$?
+    if [[ "$rc" != 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt"; then ok "$name (exit $rc, '$pat')"
+    else bad "$name (exit $rc; '$pat' not found)"; tail -6 "$RUN/out_$name.txt"; fi; }
+
+# ---- fixture code tree (a clean git repo, as b2_repo_clean requires) ---------
+CODE="$RUN/code"
+cp -Rp "$SRC" "$CODE"
+find "$CODE" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null
+rm -rf "$CODE/.git"
+( cd "$CODE" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm fixture )
+
+# ---- fixture data and config -------------------------------------------------
+"$PY" "$SRC/tests/fixtures_aml.py" "$RUN/fx" > "$RUN/fixture.log" 2>&1 || { echo "fixture failed"; cat "$RUN/fixture.log"; exit 2; }
+D="$RUN/fx/data"
+RD="$RUN/rundir"; mkdir -p "$RD/jobs"
+# stub conda hook, as tests/test_core.sh uses: activate by FULL PATH only, like ARC
+STUB="$RUN/conda_stub"; mkdir -p "$STUB/etc/profile.d"
+cat > "$STUB/etc/profile.d/conda.sh" <<'SH'
+conda() {
+    case "$1" in
+        activate) [[ -x "$2/bin/python" ]] || return 1
+                  export CONDA_PREFIX="$2" CONDA_DEFAULT_ENV="$2" PATH="$2/bin:$PATH" ;;
+        list)     echo "# stub conda list --explicit for ${CONDA_PREFIX:-none}" ;;
+        *)        echo "stub conda: unsupported $*" >&2; return 1 ;;
+    esac
+}
+SH
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+cat > "$CODE/config/aml.fixture.env" <<EOF
+B2_CODE_EXPECTED=$CODE
+RUN_DIR=$RD
+CONDA_BASE=$STUB
+SCPLUS_ENV=$ENVP
+PAIRING_ENV=$ENVP
+RNA_H5AD=$D/rna.h5ad
+RNA_H5AD_SHA256=$(sha "$D/rna.h5ad")
+ATAC_H5AD=$D/atac.h5ad
+ATAC_H5AD_SHA256=$(sha "$D/atac.h5ad")
+RNA_GLUE_H5AD=$D/rna_glue.h5ad
+RNA_GLUE_H5AD_SHA256=$(sha "$D/rna_glue.h5ad")
+ATAC_GLUE_H5AD=$D/atac_glue.h5ad
+ATAC_GLUE_H5AD_SHA256=$(sha "$D/atac_glue.h5ad")
+CROSSWALK_TSV=$CODE/config/crosswalk_granja_bmm.tsv
+CROSSWALK_SHA256=$(sha "$CODE/config/crosswalk_granja_bmm.tsv")
+LATENT_KEY=X_glue
+PAIR_GROUP_KEY=patient_id
+PAIR_GROUP_KEY_ATAC=patient_id
+SPECIMEN_KEY=specimen
+PURITY_RNA_LABEL_KEY=predicted_CellType_Broad
+PURITY_RNA_QC_KEY=mapping_error_QC
+PURITY_RNA_QC_PASS=Pass
+PURITY_ATAC_LABEL_KEY=granja_predicted_celltype
+RNA_VAR_NAMES_FROM=gene_name_v44
+EXCLUDE_SPECIMENS="S3b S3c"
+EXPECT_RNA_CELLS_IN_SCOPE=2060
+EXPECT_ATAC_CELLS_IN_SCOPE=1600
+PATIENT_CAP_RULE=median
+PLANNED_METACELLS_UNCAPPED=320
+PLANNED_METACELLS_CAPPED=260
+PLANNED_N_PATIENTS_CAPPED=3
+EXPECT_GROUPS=5
+K=10
+OVERSAMPLE=2
+FLOOR=0
+MIN_CELLS=50
+PAIR_SEED=666
+SELFCHECK_PER_GROUP=2
+PAIR_MAX_DENSE_GB=
+H5MU_GROUP_KEY=patient_id
+PAIRING_PINS_MIN_DISTS=7
+D_ENV=00_env_check
+D_PAIR=02_pairing
+PAIRED_H5MU=02_pairing/ACC_GEX.h5mu
+EOF
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfg )
+mkdir -p "$RD/00_env_check"; printf 'G1 PASS\nfixture\n' > "$RD/00_env_check/G1_RESULT.txt"
+export B2_CODE="$CODE" B2_ENV="$CODE/config/aml.fixture.env"
+
+echo "== the job script runs at all (the layer that was broken) ==" | tee -a "$LOG"
+expect 0 aml_pairing_dryrun bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' dry-run"
+expect_nz aml_pairing_rejects_bad_mode "usage:" bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' wrong-mode"
+expect_nz aml_pairing_needs_rundir_cwd "submit from RUN_DIR" bash -c "cd '$RUN' && bash '$CODE/slurm/aml_pairing.sbatch' dry-run"
+# run mode must REFUSE while the dense stop is unset, rather than guessing
+expect_nz aml_pairing_run_needs_dense_stop "PAIR_MAX_DENSE_GB is empty" bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' run"
+
+echo "== with the dense stop set, run mode completes ==" | tee -a "$LOG"
+sed -i 's/^PAIR_MAX_DENSE_GB=$/PAIR_MAX_DENSE_GB=8/' "$CODE/config/aml.fixture.env"
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfg2 )
+expect 0 aml_pairing_run bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' run"
+expect 0 aml_pairing_outputs "$PY" "$SRC/tests/check_aml_sbatch_outputs.py" "$RD"
+expect_nz aml_pairing_no_overwrite "refusing to overwrite" bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' run"
+
+echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
+[[ "$N_FAIL" == 0 ]]
