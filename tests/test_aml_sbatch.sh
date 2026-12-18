@@ -167,5 +167,78 @@ per_peak_sha256=%s
 ' "$ASHA" > "$DBL/crosscheck.txt"
 expect_nz aml_chardropped_rejects_failed_marker "not 'CROSSCHECK PASS'"     bash -c "cd '$RD' && B2_AUDIT_PER_PEAK_SHA256='$ASHA' bash '$CODE/slurm/aml_characterize_dropped.sbatch'"
 
+echo "== A7: DAR region sets from the metacell lineage ==" | tee -a "$LOG"
+# EXPECT_DAR_GROUPS is DERIVED from the fixture, never hard-coded: the real
+# cohort has 9 lineages and the fixture does not, so a literal here would be a
+# number that passes for the wrong reason.
+PUR="$RD/02_pairing/purity.tsv"
+NG=$("$PY" - "$PUR" <<'PYEOF'
+import sys, pandas as pd
+d = pd.read_csv(sys.argv[1], sep="\t")
+print(d["atac_top_lineage"].astype(str).nunique())
+PYEOF
+)
+echo "fixture lineages: $NG" | tee -a "$LOG"
+cat >> "$CODE/config/aml.fixture.env" <<EOF
+D_DAR=03_dar
+REGION_SET_FOLDER=01_atac/region_sets
+PAIRING_DIAGNOSTICS=02_pairing/pairing_diagnostics.csv
+PAIRING_PURITY=02_pairing/purity.tsv
+DAR_FAMILY=DARs_lineage
+DAR_FDR=0.05
+DAR_MAJORITY_SOURCE=atac
+DAR_UNMAPPED_RULE=keep_as_group
+DAR_UNMAPPED_GROUP_NAME=unclassified_by_healthy_ref
+DAR_MIN_INDEPENDENT=1
+DAR_TOP_N=50
+DAR_TOP_N_REPORT="25 50"
+DAR_PROVISIONAL_BELOW=20
+EXPECT_DAR_GROUPS=$NG
+PAIRING_FLAGGED_PATIENTS="P2"
+EOF
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfg4 )
+
+# Config is sourced AFTER the environment (build2_lib b2_init), so a config
+# value CANNOT be overridden by an env var at submit time -- that is by design,
+# the config is authoritative. Each refusal therefore gets its own config.
+# NB: capture the destination BEFORE shift -- taking "$1" after it appends the
+# override to a file named after the override and silently leaves the variant
+# identical to the original, so every refusal case passes for the wrong reason.
+mkcfg() { local f="$CODE/config/$1"; shift
+          cp "$CODE/config/aml.fixture.env" "$f"
+          printf '%s\n' "$@" >> "$f"; }
+mkcfg aml.fx.nopurity.env PAIRING_PURITY=02_pairing/does_not_exist.tsv
+mkcfg aml.fx.badsrc.env   DAR_MAJORITY_SOURCE=bogus
+mkcfg aml.fx.baddrop.env  DAR_UNMAPPED_RULE=drop
+mkcfg aml.fx.wrongn.env   EXPECT_DAR_GROUPS=$((NG + 3))
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfgvariants )
+
+# a refusal must leave NO output directory behind: that bug shipped once on
+# aml_pairing and was caught only by an integration test, not by review.
+rm -rf "$RD/03_dar"
+expect_nz aml_region_sets_precondition_before_mkdir "purity table not found" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.nopurity.env' bash '$CODE/slurm/aml_region_sets.sbatch'"
+if [[ -e "$RD/03_dar" ]]; then bad "aml_region_sets_leaves_no_debris (03_dar created by a refusal)"
+else ok "aml_region_sets_leaves_no_debris"; fi
+
+expect_nz aml_region_sets_rejects_bad_majority_source "must be atac or rna" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badsrc.env' bash '$CODE/slurm/aml_region_sets.sbatch'"
+expect_nz aml_region_sets_rejects_unimplemented_unmapped_rule "only DAR_UNMAPPED_RULE=keep_as_group" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.baddrop.env' bash '$CODE/slurm/aml_region_sets.sbatch'"
+
+rm -rf "$RD/03_dar" "$RD/01_atac"
+expect 0 aml_region_sets bash -c "cd '$RD' && bash '$CODE/slurm/aml_region_sets.sbatch'"
+expect 0 aml_region_sets_outputs "$PY" "$SRC/tests/check_aml_region_sets.py" "$RD" "$NG"
+
+# the group-count gate must refuse a write that does not match what config expects
+rm -rf "$RD/03_dar" "$RD/01_atac"
+# any nonzero is the requirement here: the write step and the BED-count guard
+# can each be the one that refuses, and which of them fires is not the contract
+expect_nz aml_region_sets_rejects_wrong_expect_groups "" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.wrongn.env' bash '$CODE/slurm/aml_region_sets.sbatch'"
+
+expect_nz aml_region_sets_refuses_overwrite "refusing to overwrite" \
+    bash -c "cd '$RD' && bash '$CODE/slurm/aml_region_sets.sbatch'"
+
 echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
 [[ "$N_FAIL" == 0 ]]
