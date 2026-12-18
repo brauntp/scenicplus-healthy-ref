@@ -120,5 +120,36 @@ expect 0 aml_pairing_run bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbat
 expect 0 aml_pairing_outputs "$PY" "$SRC/tests/check_aml_sbatch_outputs.py" "$RD"
 expect_nz aml_pairing_no_overwrite "refusing to overwrite" bash -c "cd '$RD' && bash '$CODE/slurm/aml_pairing.sbatch' run"
 
+echo "== A6 part (b): characterize_dropped and its cross-check gate ==" | tee -a "$LOG"
+# a per-peak audit CSV over the fixture peaks, and a marker bound to its sha256
+DBL="$RD/01_db_audit_local"; mkdir -p "$DBL"
+"$PY" - "$D/atac.h5ad" "$DBL/peak_overlap_audit.per_peak.csv" <<'PYEOF'
+import sys, anndata, pandas as pd
+v = anndata.read_h5ad(sys.argv[1], backed="r").var_names
+pd.DataFrame({"region": list(v),
+              "representable": [i % 4 != 0 for i in range(len(v))]}).to_csv(sys.argv[2], index=False)
+PYEOF
+ACSV="$DBL/peak_overlap_audit.per_peak.csv"
+ASHA=$(sha256sum "$ACSV" | cut -d' ' -f1)
+printf 'CROSSCHECK PASS
+per_peak_sha256=%s
+' "$ASHA" > "$DBL/crosscheck.txt"
+cat >> "$CODE/config/aml.fixture.env" <<EOF
+D_DB_LOCAL=01_db_audit_local
+D_DBCHAR=01_db_characterize
+PURITY_ATAC_LABEL_KEY=granja_predicted_celltype
+EOF
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfg3 )
+
+expect 0 aml_chardropped bash -c "cd '$RD' && B2_AUDIT_PER_PEAK_SHA256='$ASHA' bash '$CODE/slurm/aml_characterize_dropped.sbatch'"
+expect 0 aml_chardropped_outputs "$PY" "$SRC/tests/check_aml_chardropped.py" "$RD"
+# the gate must refuse a CSV the marker does not describe
+rm -rf "$RD/01_db_characterize"
+expect_nz aml_chardropped_rejects_unbound_sha "not bound to this audit CSV"     bash -c "cd '$RD' && B2_AUDIT_PER_PEAK_SHA256=deadbeef bash '$CODE/slurm/aml_characterize_dropped.sbatch'"
+printf 'CROSSCHECK FAIL
+per_peak_sha256=%s
+' "$ASHA" > "$DBL/crosscheck.txt"
+expect_nz aml_chardropped_rejects_failed_marker "not 'CROSSCHECK PASS'"     bash -c "cd '$RD' && B2_AUDIT_PER_PEAK_SHA256='$ASHA' bash '$CODE/slurm/aml_characterize_dropped.sbatch'"
+
 echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
 [[ "$N_FAIL" == 0 ]]

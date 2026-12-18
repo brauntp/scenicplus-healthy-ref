@@ -46,7 +46,11 @@ import anndata as ad
 
 root = Path(sys.argv[1]); D = root / "data"; D.mkdir(parents=True, exist_ok=True)
 rng = np.random.default_rng(20261217)
-NG, NP, LD = 200, 400, 10
+# NP is 2,000 rather than 400 so that 04_db/reanalyze_dropped.py has enough
+# peaks per prevalence stratum to run its 1:1 matching; at 400 it exits with
+# 'no stratum had enough peaks in both classes', which is a fixture limit and
+# not something the real 565,842-peak object hits.
+NG, NP, LD = 200, 2000, 10
 
 # (patient, specimen, patient_level, n_atac, n_rna, rna_label, atac_label)
 SPECS = [
@@ -130,7 +134,10 @@ with h5py.File(D / "rna.h5ad", "r+") as _f:
     _i = _order.index("gene_name")
     _order.insert(_i + 1, "gene_name")
     _v.attrs["column-order"] = np.array(_order, dtype=object)
-ad.AnnData(X=Xa, obs=obs_a, var=peaks).write_h5ad(D / "atac.h5ad")
+# ATAC is written SPARSE (CSR), as the real object is: 04_db/characterize_dropped.py
+# streams the sparse matrix in row blocks and refuses a dense X outright.
+import scipy.sparse as _sp
+ad.AnnData(X=_sp.csr_matrix(Xa), obs=obs_a, var=peaks).write_h5ad(D / "atac.h5ad")
 pr = rng.permutation(len(obs_r)); pa = rng.permutation(len(obs_a))
 ad.AnnData(obs=pd.DataFrame(index=obs_r.index[pr]),
            obsm={"X_glue": Zr[pr]}).write_h5ad(D / "rna_glue.h5ad")
