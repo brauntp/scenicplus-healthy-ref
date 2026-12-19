@@ -273,6 +273,7 @@ CTDB_SRC=$RUN/ctdbsrc
 CTDB_CBUST=$RUN/cbust
 CTDB_GENOME_FA=$RUN/fake.fasta
 CTDB_BOWTIE_INDEX=$RUN/fake.bowtie_index
+CTDB_GENOME_FA_SHA256=$(sha256sum "$RUN/fake.fasta" | cut -d' ' -f1)
 CTDB_CONTIGS=chr1
 CTDB_OUT_BASENAME=fixture_db
 CTDB_BGPADDING=0
@@ -294,6 +295,12 @@ expect_nz aml_build_db_rejects_bed_sha "sha256 MISMATCH" \
     bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badbedsha.env' bash '$CODE/slurm/aml_build_db.sbatch'"
 expect_nz aml_build_db_rejects_motif_count "CTDB_EXPECT_MOTIFS" \
     bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badmotifn.env' bash '$CODE/slurm/aml_build_db.sbatch'"
+
+# the FASTA hash is now the gate that stands in for sequence correctness
+mkcfg aml.fx.badfasta.env CTDB_GENOME_FA_SHA256=1111111111111111111111111111111111111111111111111111111111111111
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfgdbfa )
+expect_nz aml_build_db_rejects_unpinned_fasta "sha256 MISMATCH" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badfasta.env' bash '$CODE/slurm/aml_build_db.sbatch'"
 
 # BED no longer the object var_names (motif list still valid, so we reach it)
 sed -i '1s/^chr1\t/chr9\t/' "$CBED"

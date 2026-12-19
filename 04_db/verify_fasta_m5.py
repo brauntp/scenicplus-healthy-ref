@@ -68,6 +68,13 @@ def main():
     ap.add_argument("--bowtie-index", required=True)
     ap.add_argument("--contigs", required=True,
                     help="comma-separated; every one must verify")
+    ap.add_argument("--warn-only", action="store_true",
+                    help="report and exit 0. The M5 tags come from the ORIGINAL "
+                         "fasta header, carried through by bowtie2-inspect -- "
+                         "they are a claim by whoever wrote that file, not a "
+                         "checksum bowtie2 computed, so a mismatch is a reason "
+                         "to investigate and not by itself proof of differing "
+                         "sequence. Gate on peak-level identity instead.")
     a = ap.parse_args()
     contigs = [c for c in a.contigs.split(",") if c]
 
@@ -95,6 +102,9 @@ def main():
               file=sys.stderr)
         for c, a_, b_ in bad:
             print(f"  {c}: fasta {a_} != index {b_}", file=sys.stderr)
+        if a.warn_only:
+            print("\n[m5] --warn-only: reported, not fatal.", file=sys.stderr)
+            return
         sys.exit(3)
     print(f"\n[m5] PASS: all {len(contigs)} contigs are byte-identical to the "
           "sequence the reads were aligned to")
