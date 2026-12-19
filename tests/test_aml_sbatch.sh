@@ -240,5 +240,79 @@ expect_nz aml_region_sets_rejects_wrong_expect_groups "" \
 expect_nz aml_region_sets_refuses_overwrite "refusing to overwrite" \
     bash -c "cd '$RD' && bash '$CODE/slurm/aml_region_sets.sbatch'"
 
+echo "== A6: custom cisTarget database build, refusal paths ==" | tee -a "$LOG"
+# a BED that IS the fixture ATAC var_names, and a motif collection of stubs
+DBA="$RD/01_db_audit"; mkdir -p "$DBA"
+"$PY" - "$D/atac.h5ad" "$DBA/consensus_peaks.bed" <<'PYEOF'
+import sys, anndata
+v = anndata.read_h5ad(sys.argv[1], backed="r").var_names.astype(str)
+with open(sys.argv[2], "w") as fh:
+    for r in v:
+        c, se = r.split(":"); a, b = se.split("-")
+        fh.write(f"{c}\t{a}\t{b}\t{r}\n")
+print(f"wrote {len(v)} regions")
+PYEOF
+CBED="$DBA/consensus_peaks.bed"
+BSHA=$(sha256sum "$CBED" | cut -d' ' -f1)
+MDIR="$RUN/motifs"; mkdir -p "$MDIR"
+: > "$CODE/config/motifs_shared_screen_v10_clust_public.txt"
+for i in 1 2 3 4 5; do echo "mot_$i" >> "$CODE/config/motifs_shared_screen_v10_clust_public.txt"; printf 'test\n' > "$MDIR/mot_$i.cb"; done
+LSHA=$(sha256sum "$CODE/config/motifs_shared_screen_v10_clust_public.txt" | cut -d' ' -f1)
+mkdir -p "$RUN/ctdbsrc"; printf '#!/bin/bash\nexit 0\n' > "$RUN/cbust"; chmod +x "$RUN/cbust"
+touch "$RUN/fake.fasta" "$RUN/fake.bowtie_index.1.bt2"
+cat >> "$CODE/config/aml.fixture.env" <<EOF
+D_DBCUSTOM=01_db_custom
+CTDB_PREBUILT_ROLE=healthy_comparison
+CTDB_CUSTOM_ROLE=discovery
+CTDB_BED=01_db_audit/consensus_peaks.bed
+CTDB_BED_SHA256=$BSHA
+CTDB_MOTIFS_LIST_SHA256=$LSHA
+CTDB_EXPECT_MOTIFS=5
+CTDB_MOTIFS_DIR=$MDIR
+CTDB_SRC=$RUN/ctdbsrc
+CTDB_CBUST=$RUN/cbust
+CTDB_GENOME_FA=$RUN/fake.fasta
+CTDB_BOWTIE_INDEX=$RUN/fake.bowtie_index
+CTDB_CONTIGS=chr1
+CTDB_OUT_BASENAME=fixture_db
+CTDB_BGPADDING=0
+CTDB_MASK=0
+CTDB_SEED=42
+EXPECT_ATAC_PEAKS=$(grep -c . "$CBED")
+EOF
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfgdb )
+
+# Order matters: the .cb check runs BEFORE the var_names check, so the test that
+# aims at var_names must run while the motif list is still valid, and each
+# variant must carry the hashes that are current when IT runs -- a stale hash
+# makes the job refuse for the wrong reason and the test pass for the wrong one.
+rm -rf "$RD/01_db_custom"
+mkcfg aml.fx.badbedsha.env CTDB_BED_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+mkcfg aml.fx.badmotifn.env CTDB_EXPECT_MOTIFS=999
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfgdbv1 )
+expect_nz aml_build_db_rejects_bed_sha "sha256 MISMATCH" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badbedsha.env' bash '$CODE/slurm/aml_build_db.sbatch'"
+expect_nz aml_build_db_rejects_motif_count "CTDB_EXPECT_MOTIFS" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badmotifn.env' bash '$CODE/slurm/aml_build_db.sbatch'"
+
+# BED no longer the object var_names (motif list still valid, so we reach it)
+sed -i '1s/^chr1\t/chr9\t/' "$CBED"
+XSHA=$(sha256sum "$CBED" | cut -d' ' -f1)
+mkcfg aml.fx.bedmismatch.env CTDB_BED_SHA256=$XSHA
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfgdbv2 )
+expect_nz aml_build_db_rejects_bed_not_varnames "BED regions != ATAC var_names" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.bedmismatch.env' bash '$CODE/slurm/aml_build_db.sbatch'"
+
+# a motif id whose .cb is absent must stop the build, not be silently skipped
+echo "mot_absent" >> "$CODE/config/motifs_shared_screen_v10_clust_public.txt"
+NSHA=$(sha256sum "$CODE/config/motifs_shared_screen_v10_clust_public.txt" | cut -d' ' -f1)
+mkcfg aml.fx.missingcb.env CTDB_BED_SHA256=$XSHA CTDB_MOTIFS_LIST_SHA256=$NSHA CTDB_EXPECT_MOTIFS=6
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfgdbv3 )
+expect_nz aml_build_db_rejects_missing_cb "have no .cb" \
+    bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.missingcb.env' bash '$CODE/slurm/aml_build_db.sbatch'"
+
+if [[ -e "$RD/01_db_custom" ]]; then bad "aml_build_db_leaves_no_debris (01_db_custom created by a refusal)"
+else ok "aml_build_db_leaves_no_debris"; fi
+
 echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
 [[ "$N_FAIL" == 0 ]]
