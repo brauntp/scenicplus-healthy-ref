@@ -148,6 +148,11 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "  scoring : bgpadding=$CTDB_BGPADDING mask=$CTDB_MASK seed=$CTDB_SEED"
     echo
     echo "--- handing over to the build script's own validation ---"
+    # under the env the BUILD will use, not the one the checks above used --
+    # validating a different environment than the job runs in is worthless
+    b2_clean_env "$CTDB_ENV"
+    b2_activate "$CTDB_ENV"
+    echo "validating against: $CTDB_ENV"
     bash "$B2_CODE/04_db/build_cistarget_db.sh" \
         --bed "$BED" --genome-fa "$CTDB_GENOME_FA" \
         --motifs-dir "$CTDB_MOTIFS_DIR" --motifs-list "$LIST" \
