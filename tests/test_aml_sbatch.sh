@@ -302,6 +302,25 @@ mkcfg aml.fx.badfasta.env CTDB_GENOME_FA_SHA256=11111111111111111111111111111111
 expect_nz aml_build_db_rejects_unpinned_fasta "sha256 MISMATCH" \
     bash -c "cd '$RD' && B2_ENV='$CODE/config/aml.fx.badfasta.env' bash '$CODE/slurm/aml_build_db.sbatch'"
 
+# the job must survive a contaminated submitting shell: a foreign python ahead
+# of conda on PATH, and another env's lib on LD_LIBRARY_PATH. Both happened on
+# ARC and both stopped the job at b2_activate.
+mkdir -p "$RUN/fakebin"
+printf '#!/bin/bash\necho WRONG-PYTHON\n' > "$RUN/fakebin/python"; chmod +x "$RUN/fakebin/python"
+rm -rf "$RD/01_db_custom"
+PATH="$RUN/fakebin:$PATH" LD_LIBRARY_PATH="/nonexistent/miniconda3/envs/other/lib" \
+    bash -c "cd '$RD' && DRY_RUN=1 bash '$CODE/slurm/aml_build_db.sbatch'" \
+    > "$RUN/out_aml_build_db_dirty_shell.txt" 2>&1
+if grep -q "python resolves to" "$RUN/out_aml_build_db_dirty_shell.txt"; then
+    bad "aml_build_db_survives_dirty_shell (still tripped the activation guard)"
+    tail -3 "$RUN/out_aml_build_db_dirty_shell.txt"
+elif grep -q "\[2/5\]" "$RUN/out_aml_build_db_dirty_shell.txt"; then
+    ok "aml_build_db_survives_dirty_shell"
+else
+    bad "aml_build_db_survives_dirty_shell (never reached step 2)"
+    tail -3 "$RUN/out_aml_build_db_dirty_shell.txt"
+fi
+
 # BED no longer the object var_names (motif list still valid, so we reach it)
 sed -i '1s/^chr1\t/chr9\t/' "$CBED"
 XSHA=$(sha256sum "$CBED" | cut -d' ' -f1)
