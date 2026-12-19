@@ -340,5 +340,14 @@ expect_nz aml_build_db_rejects_missing_cb "have no .cb" \
 if [[ -e "$RD/01_db_custom" ]]; then bad "aml_build_db_leaves_no_debris (01_db_custom created by a refusal)"
 else ok "aml_build_db_leaves_no_debris"; fi
 
+echo "== A6: rankings resume ==" | tee -a "$LOG"
+# the resume must refuse when the scores db it would consume is not there,
+# and must not create its output directory on the way to refusing
+rm -rf "$RD/01_db_custom"
+expect_nz aml_db_rankings_rejects_missing_scores "scores db not found" \
+    bash -c "cd '$RD' && bash '$CODE/slurm/aml_db_rankings.sbatch'"
+if [[ -e "$RD/01_db_custom" ]]; then bad "aml_db_rankings_leaves_no_debris"
+else ok "aml_db_rankings_leaves_no_debris"; fi
+
 echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
 [[ "$N_FAIL" == 0 ]]

@@ -26,6 +26,11 @@
 #
 # 3,730 motifs x 565,842 regions: ~7.9 GiB per matrix, ~24 GiB peak RAM, and
 # 1.197x the work of the upstream 300k x 5,876 reference, so ~12-22 h at 32
+# (measured: scoring actually took 1h45 at 32 cpus, well under that estimate).
+# --mem is 200G, not the 64G the matrix arithmetic suggests: run 11797522 died
+# writing the rankings feather with ArrowMemoryError at MaxRSS 20.09 G, which
+# points at address space rather than resident memory, since pyarrow mmaps the
+# inputs. Headroom is cheaper than a second 2-hour failure.
 # cpus. If 64-core nodes are schedulable, override at submit time with
 #   --cpus-per-task=64 --time=16:00:00
 #
@@ -35,7 +40,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=32
-#SBATCH --mem=64G
+#SBATCH --mem=200G
 #SBATCH --time=30:00:00
 #SBATCH --output=jobs/%x-%j.out
 #SBATCH --error=jobs/%x-%j.err
