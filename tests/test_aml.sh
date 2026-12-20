@@ -180,6 +180,11 @@ expect_nz a10_rejects_foreign_links "Refusing to guess" \
     "$PY" "$SRC/05_report/patient_support.py" --h5mu "$O/ACC_GEX.h5mu" \
     --links "$RUN/a10/links.tsv" --out-prefix "$RUN/a10/bad2"
 
+echo "== region-arm coverage: the healthy_arm column ==" | tee -a "$LOG"
+# Joins on coordinates, never the BED rank-id name column; counts slots and
+# distinct regions separately; a region missing from the audit is fatal.
+expect 0 region_arm_coverage "$PY" "$SRC/tests/check_region_arm_coverage.py"
+
 echo "== assertions on the written outputs ==" | tee -a "$LOG"
 expect 0 assertions "$PY" "$SRC/tests/check_aml_outputs.py" "$RUN"
 

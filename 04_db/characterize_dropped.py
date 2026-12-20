@@ -23,9 +23,13 @@ So this script asks your data, not the annotation:
   3. SPECIFICITY -- max-group mean / mean over groups. A cell-type-restricted
      enhancer scores high; a housekeeping promoter or a noise peak scores low.
 
-The verdict turns on 3: if dropped peaks are MORE cell-type-specific than kept
-peaks, the database is discarding the informative tail and a custom build is
-justified. If they are less specific AND lower prevalence, the loss is cheap.
+Reading 3 is the one that bears on a custom build: if dropped peaks are MORE
+cell-type-specific than kept peaks, the database is discarding the informative
+tail. But every comparison this script makes is UNMATCHED, and dropped peaks
+are systematically less prevalent, so an unmatched specificity effect largely
+measures that confound. THIS SCRIPT THEREFORE PRINTS NO VERDICT. It writes the
+per-peak table that reanalyze_dropped.py reads, and the prevalence-matched test
+there is what the A6 decision rests on.
 
 MEMORY
 ------
@@ -323,7 +327,7 @@ def main():
         res[nm] = dict(p=float(u.pvalue), effect_dropped_higher=float(rb))
 
     print("\n" + "=" * 74)
-    print("DROPPED-PEAK CHARACTERISATION")
+    print("DROPPED-PEAK CHARACTERISATION (UNMATCHED COMPARISONS)")
     print("=" * 74)
     print(f"{'metric':<16}{'representable':>16}{'dropped':>12}"
           f"{'effect':>10}{'p':>12}")
@@ -337,6 +341,8 @@ def main():
         print(f"{nm:<16}{k:>16.4f}{d:>12.4f}{e:>+10.3f}"
               f"{res[nm]['p']:>12.2e}")
     print("\neffect is rank-biserial: positive means DROPPED peaks score higher")
+    print("these are UNMATCHED: dropped peaks are less prevalent, and prevalence")
+    print("and specificity are coupled. The matched test is reanalyze_dropped.py.")
 
     # ---- A6 AML addition: the same reading, by patient ----------------------
     if len(specificities) > 1:
@@ -365,27 +371,26 @@ def main():
             print("  case: which reading governs is Ted's call. Reporting both and")
             print("  taking no verdict from the second one.")
 
-    spec_e = res["specificity"]["effect_dropped_higher"]
-    prev_e = res["prevalence"]["effect_dropped_higher"]
+    # NO VERDICT IS PRINTED HERE, BY DESIGN.
+    #
+    # Every effect above is UNMATCHED: representable and dropped peaks are
+    # compared as they fall, and dropped peaks are systematically the less
+    # prevalent of the two. Prevalence and specificity are coupled, so an
+    # unmatched specificity effect largely measures that confound rather
+    # than the thing A6 asks about. This script once printed
+    # "CUSTOM DATABASE JUSTIFIED" from an unmatched +0.152 while
+    # reanalyze_dropped.py, writing into the SAME output folder, printed
+    # "PRECOMPUTED DATABASE IS ADEQUATE" from the prevalence-matched
+    # -0.0265 -- two opposite verdicts from one run, with no way for a
+    # reader of the folder to tell which governed. The matched reading is
+    # the one the A6 decision rests on, so the verdict belongs to that
+    # script alone and this one reports its comparisons unlabelled by any.
     print("-" * 74)
-    if spec_e > 0.1:
-        verdict = "CUSTOM DATABASE JUSTIFIED"
-        why = ("dropped peaks are MORE cell-type-specific than retained ones, "
-               "so the database is discarding exactly the restricted elements "
-               "an eGRN analysis is looking for")
-    elif prev_e < -0.1 and spec_e < 0.05:
-        verdict = "PRECOMPUTED DATABASE IS FINE"
-        why = ("dropped peaks are both less prevalent and no more "
-               "cell-type-specific -- consistent with weak or technical peaks, "
-               "so the loss is cheap")
-    else:
-        verdict = "GENUINELY BORDERLINE"
-        why = ("dropped peaks are not clearly worse than retained ones. The "
-               "loss is unbiased but real; decide on cost, and report the "
-               "dropped fraction either way")
-    print(f"VERDICT: {verdict}")
-    for line in (why[i:i + 70] for i in range(0, len(why), 70)):
-        print(f"  {line}")
+    print("NO VERDICT FROM THIS SCRIPT. Every effect above is UNMATCHED, and")
+    print("dropped peaks are systematically less prevalent, so an unmatched")
+    print("specificity effect largely measures that confound. The verdict on")
+    print("the database comes from the prevalence-matched test in")
+    print("reanalyze_dropped.py, which reads the per-peak table written below.")
     print("-" * 74)
 
     out = {"n_peaks": int(len(peaks)), "n_cells": int(n_obs),
@@ -393,7 +398,10 @@ def main():
            "group_keys": group_names,
            "n_groups_per_key": [int(len(u)) for u in uniqs],
            "representable": kept, "dropped": drop, "tests": res,
-           "verdict": verdict, "rationale": why}
+           "verdict": None,
+           "verdict_source": "reanalyze_dropped.py (prevalence-matched); "
+                             "this script reports UNMATCHED comparisons only",
+           "rationale": None}
     Path(f"{args.out}.summary.json").write_text(json.dumps(out, indent=2))
     _cols = {"region": peaks, "representable": rep,
              "prevalence": prevalence, "strength": strength,

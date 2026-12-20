@@ -30,5 +30,27 @@ for tag in ("celltype", "patient_id"):
         m = json.load(open(f))["matched"]
         check(f"{tag}: prevalence confound removed (ratio ~1)",
               abs(m["prevalence_ratio"] - 1.0) < 0.05, str(m["prevalence_ratio"]))
+# ---- the verdict belongs to the MATCHED test, not to this script ----------
+# characterize_dropped.py once printed "CUSTOM DATABASE JUSTIFIED" off the
+# UNMATCHED +0.152 while reanalyze_dropped.py printed the opposite off the
+# prevalence-matched -0.0265, into the same folder. These assertions fail if
+# a verdict ever comes back here.
+check("characterize summary carries NO verdict",
+      s.get("verdict") is None and s.get("rationale") is None,
+      f"verdict={s.get('verdict')!r} rationale={s.get('rationale')!r}")
+check("characterize summary names where the verdict DOES come from",
+      "reanalyze_dropped" in str(s.get("verdict_source", "")),
+      str(s.get("verdict_source")))
+_lg = O / "characterize_dropped.log"
+if _lg.exists():
+    _t = _lg.read_text()
+    check("characterize log prints no VERDICT line",
+          "VERDICT:" not in _t,
+          [l for l in _t.splitlines() if "VERDICT:" in l][:1])
+    check("characterize log says the verdict is reanalyze_dropped.py's",
+          "reanalyze_dropped.py" in _t)
+    check("characterize log labels its comparisons UNMATCHED",
+          "UNMATCHED" in _t)
+
 print(f"\n{len(fails)} failed" if fails else "\nall A6 part (b) assertions passed")
 sys.exit(1 if fails else 0)
