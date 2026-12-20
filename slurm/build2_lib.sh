@@ -74,6 +74,22 @@ b2_fresh_dir() {
 }
 
 # b2_activate <env full path> -- conda env by FULL PATH only (S8)
+# --export=ALL carries the submitting shell's PATH and LD_LIBRARY_PATH into the
+# job. A spack python ahead of conda makes b2_activate refuse; conda env libs
+# left on LD_LIBRARY_PATH (activate.d hooks prepend, nothing restores on
+# deactivate) can shadow the libraries of whichever env we then activate. Both
+# have happened. Make the job independent of where it was submitted from: drop
+# inherited conda-env library paths, and put the env we are about to use first.
+b2_clean_env() {   # $1 = env prefix to put first
+    local keep=""
+    IFS=: read -ra _p <<< "${LD_LIBRARY_PATH:-}"
+    for d in ${_p[@]+"${_p[@]}"}; do
+        case "$d" in */miniconda3/envs/*) ;; "") ;; *) keep="${keep:+$keep:}$d" ;; esac
+    done
+    export LD_LIBRARY_PATH="$keep"
+    export PATH="$1/bin:$PATH"
+}
+
 b2_activate() {
     local envp="$1"
     [[ "$envp" == /* ]] || b2_die "env must be a full path, got '$envp'"

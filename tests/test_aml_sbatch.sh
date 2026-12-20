@@ -340,6 +340,8 @@ expect_nz aml_build_db_rejects_missing_cb "have no .cb" \
 if [[ -e "$RD/01_db_custom" ]]; then bad "aml_build_db_leaves_no_debris (01_db_custom created by a refusal)"
 else ok "aml_build_db_leaves_no_debris"; fi
 
+expect 0 b2_functions_all_defined bash "$SRC/tests/check_b2_functions_defined.sh"
+
 echo "== A6: rankings resume ==" | tee -a "$LOG"
 # the resume must refuse when the scores db it would consume is not there,
 # and must not create its output directory on the way to refusing

@@ -59,22 +59,6 @@ OUTDIR="$RUN_DIR/$D_DBCUSTOM"
 PREFIX="$OUTDIR/$CTDB_OUT_BASENAME"
 NCPU="${SLURM_CPUS_PER_TASK:-4}"
 CTDB_ENV="${CTDB_ENV:-$SCPLUS_ENV}"   # scenicplus carries pyarrow/numpy/pandas
-# --export=ALL carries the submitting shell's PATH and LD_LIBRARY_PATH into the
-# job. A spack python ahead of conda makes b2_activate refuse; conda env libs
-# left on LD_LIBRARY_PATH (activate.d hooks prepend, nothing restores on
-# deactivate) can shadow the libraries of whichever env we then activate. Both
-# have happened. Make the job independent of where it was submitted from: drop
-# inherited conda-env library paths, and put the env we are about to use first.
-b2_clean_env() {   # $1 = env prefix to put first
-    local keep=""
-    IFS=: read -ra _p <<< "${LD_LIBRARY_PATH:-}"
-    for d in ${_p[@]+"${_p[@]}"}; do
-        case "$d" in */miniconda3/envs/*) ;; "") ;; *) keep="${keep:+$keep:}$d" ;; esac
-    done
-    export LD_LIBRARY_PATH="$keep"
-    export PATH="$1/bin:$PATH"
-}
-
 MASKFLAG=()
 [[ "$CTDB_MASK" == "1" ]] && MASKFLAG=(--mask)   # see config: 0 for this project
 
