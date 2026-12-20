@@ -65,9 +65,44 @@ cfg_set()   { grep -Eq "^$1=[^[:space:]#]" "$SRC/config/aml.env"; }
 for k in TOPIC_MALLET_MEMORY STAGE27_H5AD; do
     expect 0 "aml_env_leaves_${k}_open" cfg_empty "$k"
 done
-for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT DAR_MAJORITY_SOURCE DAR_UNMAPPED_RULE; do
+for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT DAR_MAJORITY_SOURCE DAR_UNMAPPED_RULE \
+         TOPIC_PILOT_MALLET_MEMORY TOPIC_PILOT_MATRIX TOPIC_PILOT_MEM TOPIC_PILOT_TIME TOPIC_PY_RESERVE_GB; do
     expect 0 "aml_env_records_decided_${k}" cfg_set "$k"
 done
+
+echo "== A7 topics pilot: the array, the matrix and the A3 set agree ==" | tee -a "$LOG"
+PILOT="$SRC/slurm/aml_topics_pilot.sbatch"
+# shellcheck disable=SC2016
+matrix_len() { grep -E '^TOPIC_PILOT_MATRIX=' "$SRC/config/aml.env" | sed 's/^[^=]*=//; s/"//g' | wc -w; }
+matrix_shape_ok() {   # every entry must be K:iterations:threads, all integers
+    local v; v=$(grep -E '^TOPIC_PILOT_MATRIX=' "$SRC/config/aml.env" | sed 's/^[^=]*=//; s/"//g')
+    local e; for e in $v; do [[ "$e" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]] || return 1; done
+    [[ -n "$v" ]]
+}
+# The array range and the matrix length are two spellings of one number, in two
+# files. If they drift, the extra config is never run and nothing says so.
+array_matches_matrix() {
+    local hi n
+    hi=$(grep -oE '^#SBATCH --array=0-[0-9]+' "$PILOT" | grep -oE '[0-9]+$')
+    n=$(matrix_len)
+    [[ -n "$hi" ]] && (( hi + 1 == n ))
+}
+expect 0 pilot_matrix_shape matrix_shape_ok
+expect 0 pilot_array_matches_matrix array_matches_matrix
+# The pilot MEASURES TOPIC_MALLET_MEMORY, so it must neither read it as its heap
+# nor be runnable while it is set.
+expect 0 pilot_heap_is_the_pilot_key grep -q 'mm="\$TOPIC_PILOT_MALLET_MEMORY"' "$PILOT"
+expect 0 pilot_refuses_if_measured_value_set \
+    grep -q 'TOPIC_MALLET_MEMORY is set to' "$PILOT"
+# A7: topics run on the A3 set, and the two cell gates must both be passed.
+expect 0 pilot_passes_exclusion grep -q -- '--exclude-obs-values' "$PILOT"
+expect 0 pilot_gates_in_scope grep -q -- '--expect-cells "\$EXPECT_ATAC_CELLS_IN_SCOPE"' "$PILOT"
+expect 0 pilot_gates_in_file grep -q -- '--expect-cells-in-file "\$EXPECT_ATAC_CELLS"' "$PILOT"
+expect 0 pilot_calls_clean_env grep -q 'b2_clean_env "\$SCPLUS_ENV"' "$PILOT"
+expect 0 pilot_usage_has_cd grep -q 'cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_aml' "$PILOT"
+
+echo "== A3 cell exclusion in run_cistopic.py ==" | tee -a "$LOG"
+expect 0 cell_exclusion_fixtures "$PY" "$SRC/tests/check_cell_exclusion.py" "$RUN/cellexcl"
 
 echo "== A3 exclusion and the in-scope gate ==" | tee -a "$LOG"
 expect 0 excl_gate_right "$PY" "$SC" "${BASE[@]}" "${EXCL[@]}" \

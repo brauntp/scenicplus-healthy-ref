@@ -304,7 +304,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help="matrix inside --h5ad: 'X' or the name of a layers/<name> entry. "
                         "Must be sparse (csr/csc).")
     g.add_argument("--expect-cells", type=int, default=None,
-                   help="route B: stop unless the h5ad has exactly this many cells.")
+                   help="route B: stop unless exactly this many cells are IN SCOPE, "
+                        "i.e. after --exclude-obs-values. With no exclusion this is "
+                        "the h5ad's own cell count, as before.")
+    g.add_argument("--expect-cells-in-file", type=int, default=None,
+                   help="route B: stop unless the h5ad itself holds exactly this many "
+                        "cells, checked BEFORE any exclusion. Pair it with "
+                        "--expect-cells so a wrong input file and a wrong exclusion "
+                        "fail differently.")
+    g.add_argument("--exclude-obs-values", action="append", default=[],
+                   metavar="KEY=V1,V2",
+                   help="A3: drop cells whose obs[KEY] is one of V1,V2 BEFORE the "
+                        "object is built, so no excluded cell reaches the topic model. "
+                        "Repeatable. A value matching no cell is a hard error, not a "
+                        "no-op -- same contract as 02_pair/aggregate_atac_sparse.py.")
     g.add_argument("--expect-regions", type=int, default=None,
                    help="route B: stop unless the h5ad has exactly this many peaks.")
 
@@ -812,7 +825,23 @@ def h5ad_obs_columns(path, columns):
     return pd.DataFrame(out, index=pd.Index(names, name="cell"))
 
 
-def load_h5ad_binary(path, layer: str = "X", expect_cells=None, expect_regions=None):
+def parse_exclude_specs(specs):
+    """['KEY=V1,V2', ...] -> [(key, [v1, v2]), ...]. Empty/None -> []."""
+    out = []
+    for spec in specs or []:
+        if "=" not in spec:
+            die(f"--exclude-obs-values wants KEY=V1,V2; got {spec!r}")
+        key, raw = spec.split("=", 1)
+        vals = [v.strip() for v in raw.split(",") if v.strip()]
+        if not vals:
+            die(f"--exclude-obs-values {spec!r} lists no value")
+        out.append((key.strip(), vals))
+    return out
+
+
+def load_h5ad_binary(path, layer: str = "X", expect_cells=None,
+                     expect_regions=None, exclude_specs=None,
+                     expect_cells_in_file=None):
     """Route B reader (S6b-1). Returns (binary regions x cells CSR int32,
     cell_names, region_names, stats). Nothing is dropped: all-zero cells or
     peaks are a hard stop (TRAP 11), as are negative/non-finite values,
@@ -863,12 +892,52 @@ def load_h5ad_binary(path, layer: str = "X", expect_cells=None, expect_regions=N
     if M.shape != (n_cells, n_regions):
         die(f"{path}: {layer} shape {M.shape} != (n_obs {n_cells}, n_var {n_regions}); "
             f"route B expects cells x peaks")
-    if expect_cells is not None and n_cells != expect_cells:
-        die(f"{path}: {n_cells} cells, expected exactly {expect_cells}")
+    if expect_cells_in_file is not None and n_cells != expect_cells_in_file:
+        die(f"{path}: {n_cells} cells in the file, expected exactly "
+            f"{expect_cells_in_file}. This gate is on the FILE, before any "
+            f"exclusion: a mismatch means the wrong input, not a wrong exclusion.")
     if expect_regions is not None and n_regions != expect_regions:
         die(f"{path}: {n_regions} peaks, expected exactly {expect_regions}")
     if len(set(cells)) != n_cells:
         die(f"{path}: duplicate obs_names")
+
+    # -- A3 exclusion, BEFORE any statistic is taken --------------------------
+    # Same contract as 02_pair/aggregate_atac_sparse.py --exclude-obs-values, and
+    # deliberately so: both implement A3, and two spellings of one decision is how
+    # they drift apart. A value that matches no cell is a typo, not a no-op.
+    stats["n_cells_in_file"] = n_cells
+    stats["exclusions"] = []
+    per_region_in_file = None
+    if exclude_specs:
+        obs = h5ad_obs_columns(path, sorted({k for k, _ in exclude_specs}))
+        keep_mask = np.ones(n_cells, dtype=bool)
+        for key, vals in exclude_specs:
+            col = obs[key].astype(str).str.strip().to_numpy()
+            per = {v: int((col == v).sum()) for v in vals}
+            missing = sorted(v for v, n in per.items() if n == 0)
+            if missing:
+                die(f"{path}: --exclude-obs-values {key}={missing} matched no cell. "
+                    f"A value that excludes nothing is a typo, not a no-op. STOP.")
+            hit = np.isin(col, vals)
+            keep_mask &= ~hit
+            stats["exclusions"].append(
+                {"key": key, "values": list(vals), "n_cells": int(hit.sum()),
+                 "per_value": per})
+        n_keep = int(keep_mask.sum())
+        if n_keep == 0:
+            die(f"{path}: the exclusion removed every cell.")
+        per_region_in_file = np.bincount(M.indices, minlength=n_regions)
+        M = M[keep_mask]
+        cells = [c for c, k in zip(cells, keep_mask) if k]
+        n_cells = len(cells)
+        if M.shape[0] != n_cells:
+            die("exclusion left the matrix and the cell names out of step")
+    n_excluded = stats["n_cells_in_file"] - n_cells
+    stats["n_cells_excluded"] = n_excluded
+
+    if expect_cells is not None and n_cells != expect_cells:
+        die(f"{path}: {n_cells} cells IN SCOPE after excluding {n_excluded}, "
+            f"expected exactly {expect_cells}")
     if len(set(regions)) != n_regions:
         die(f"{path}: duplicate var_names")
     rx = re.compile(REGION_NAME_RE)
@@ -896,9 +965,21 @@ def load_h5ad_binary(path, layer: str = "X", expect_cells=None, expect_regions=N
     zc = np.flatnonzero(per_cell == 0)
     zr = np.flatnonzero(per_region == 0)
     if len(zc) or len(zr):
-        die(f"{path}: {len(zc)} cells and {len(zr)} peaks have NO accessible entry. "
+        # With an A3 exclusion in force, a peak can be all-zero IN SCOPE while
+        # being accessible in the file -- i.e. the excluded specimens were its
+        # only support. That is a different fact from a peak that is empty in the
+        # file, and it is a decision for Ted (A7 says topics run on ALL peaks),
+        # not something to filter away here. Say which kind, and how many.
+        extra = ""
+        if per_region_in_file is not None and len(zr):
+            caused = int((per_region_in_file[zr] > 0).sum())
+            extra = (f" Of the {len(zr)} empty peaks, {caused} ARE accessible in the "
+                     f"file and lost all support to the exclusion; "
+                     f"{len(zr) - caused} are empty in the file too.")
+        die(f"{path}: {len(zc)} cells and {len(zr)} peaks have NO accessible entry "
+            f"in the {n_cells:,} cells in scope. "
             f"S6b-1 is 'no filters' and create_cistopic_object would silently drop "
-            f"all-zero peaks (TRAP 11); stopping for a decision instead. "
+            f"all-zero peaks (TRAP 11); stopping for a decision instead.{extra} "
             f"cells e.g. {[cells[i] for i in zc[:3]]}, "
             f"peaks e.g. {[regions[i] for i in zr[:3]]}")
     stats["min_peaks_per_cell"] = int(per_cell.min())
@@ -1070,11 +1151,18 @@ def stage_lda(args, guard: Guard, t0: float) -> None:
     t = time.time()
     log.info("reading %s (layer %s) with h5py", f_h5, args.h5ad_layer)
     binary_rc, cells, regions, st = load_h5ad_binary(
-        f_h5, args.h5ad_layer, args.expect_cells, args.expect_regions)
+        f_h5, args.h5ad_layer, args.expect_cells, args.expect_regions,
+        exclude_specs=parse_exclude_specs(args.exclude_obs_values),
+        expect_cells_in_file=args.expect_cells_in_file)
     t_read = time.time() - t
-    log.info("h5ad: %d cells x %d peaks, nnz %s (source %s, %s); binarised; "
-             "min peaks/cell %d, min cells/peak %d; nothing dropped",
-             len(cells), len(regions), f"{st['nnz_binary']:,}", st["source_encoding"],
+    for rec in st["exclusions"]:
+        log.info("A3 exclusion %s in %s: %s cells dropped %s",
+                 rec["key"], rec["values"], f"{rec['n_cells']:,}", rec["per_value"])
+    log.info("h5ad: %d cells in the file, %d excluded, %d IN SCOPE x %d peaks, "
+             "nnz %s (source %s, %s); binarised; min peaks/cell %d, "
+             "min cells/peak %d; no peak or cell filter",
+             st["n_cells_in_file"], st["n_cells_excluded"], len(cells), len(regions),
+             f"{st['nnz_binary']:,}", st["source_encoding"],
              st["source_dtype"], st["min_peaks_per_cell"], st["min_cells_per_peak"])
 
     # VERIFIED (787ce42) create_cistopic_object: blacklist only if a str is given;
@@ -1119,6 +1207,11 @@ def stage_lda(args, guard: Guard, t0: float) -> None:
     rows = [("stage", "lda"), ("route", "h5ad"), ("script", "01_cistopic/run_cistopic.py"),
             ("h5ad", str(f_h5)), ("h5ad_layer", args.h5ad_layer),
             ("n_cells", len(cells)), ("n_regions", len(regions)),
+            ("n_cells_in_file", st["n_cells_in_file"]),
+            ("n_cells_excluded", st["n_cells_excluded"]),
+            ("exclude_obs_values", ";".join(
+                f"{r['key']}={','.join(r['values'])}" for r in st["exclusions"])
+             or "none"),
             ("nnz_binary", st["nnz_binary"]), ("nnz_source", st["nnz_source"]),
             ("source_dtype", st["source_dtype"]),
             ("source_encoding", st["source_encoding"]),
