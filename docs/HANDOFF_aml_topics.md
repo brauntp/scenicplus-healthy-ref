@@ -1,0 +1,132 @@
+# HANDOFF — AML SCENIC+, topics stage
+
+Written 2026-12-20 at repo commit `6080655` (branch `aml` of
+`brauntp/scenicplus-healthy-ref`, cut from build2 `8ea5ea2`).
+`main` is untouched at `34def4fb` and must stay there.
+
+Read `DECISIONS_aml_scenicplus.md` and `SPEC_aml_scenicplus.md` in this
+folder first. They are still current; this file records only what has
+happened since the build handoff and what the next session must decide.
+
+## Where things stand
+
+Everything up to and including the cisTarget databases is finished and
+verified on ARC. Topics is the next stage and nothing in it has been
+written yet.
+
+| stage | job | state |
+|---|---|---|
+| pairing | 11754292 | 37,903 metacells from 47,100; cap 1,302; 19 at cap |
+| qc_paired | 11755983 | 9 groups; marker specificity 100%; locus linkage 34/65 = 10.46x chance, p=4.2e-27 |
+| DAR region sets | 11763197 | nine BEDs x 5,000 regions |
+| genome verification | 11797410 | 0 of 565,842 peaks differ from the index FASTA |
+| custom db, scores | 11797522 | scores feathers written; the job then FAILED at rankings on a 64G cap |
+| custom db, rankings | 11799652 | COMPLETED 00:04:55 |
+
+Both database arms now exist, in the roles Ted set:
+
+- `hg38_screen_v10_clust` (prebuilt, SCREEN cCRE) = **healthy_comparison**
+- `hg38_aml565k_v10nr_clust_shared` (custom, our 565,842 peaks) = **discovery**
+
+Custom db verified after the build: 565,842 regions x 3,730 motifs in the
+scores feather; `regions_vs_motifs.rankings.feather` has 565,843 columns
+(565,842 regions + the `motifs` name column) and opens through the same
+pyarrow reader as the prebuilt. SHA256SUMS over all three feathers is in
+`01_db_custom/`.
+
+## Two defects to clear BEFORE topics output is read
+
+These are not blockers for submitting topics, but both will mislead a
+reader of an existing output folder, so clear them early.
+
+1. **`04_db/characterize_dropped.py` prints a verdict off the wrong
+   statistic.** It emits "CUSTOM DATABASE JUSTIFIED" from the naive
+   +0.152 effect, while `reanalyze_dropped.py` in the same output folder
+   emits "PRECOMPUTED DATABASE IS ADEQUATE" from the matched -0.0265.
+   The matched reading is the one the decision rested on (cell-type
+   -0.0265, p=4.4e-23; by-patient -0.0459, p=3.3e-66; healthy's own
+   comparator -0.0195). The naive verdict should not be printed at all,
+   or should be labelled as the unmatched comparison it is.
+
+2. **The 7,580 discovery-only regions have no per-region flag.** DAR
+   regions are 81.59% representable in the prebuilt database (worst in
+   cDC at 74.8%), so 7,580 distinct regions can be scored in the
+   discovery arm and not in the comparison arm. They are *unmeasurable
+   in healthy*, NOT *absent in healthy*, and nothing in the output
+   currently distinguishes those. This flag must exist before anyone
+   reads the first enrichment table, or the natural misreading is
+   "AML-specific element".
+
+## What the topics stage needs
+
+Five scripts are still healthy-shaped and have had no AML pass:
+`topics_pilot.sbatch`, `topics_array.sbatch`, `topics_select.sbatch`,
+`topics_binarize.sbatch`, `scenicplus.sbatch`.
+
+Two config values in `config/aml.env` are deliberately unset:
+
+- `TOPIC_MALLET_MEMORY=` — needs the AML timing pilot. **G1 confirmed the
+  MALLET launcher hard-codes `MEMORY=1g` and ignores `MALLET_MEMORY`**, so
+  whatever the pilot measures must be driven through `_JAVA_OPTIONS`, as
+  the healthy build did. Healthy used 32G; AML is 37,903 metacells
+  against healthy's smaller set, so do not assume 32G carries over.
+- `STAGE27_H5AD=` / `STAGE27_H5AD_SHA256=` — unpinned on purpose.
+
+`TOPIC_PATIENT_AUTO_EXCLUDE=0` must stay 0 (A7). Patients are flagged,
+never dropped.
+
+## Still undecided (Ted deferred)
+
+**The patient-support flag.** The approved ">50% of supporting metacells
+from one patient" rule provably cannot fire at this cohort size: one
+patient holds at most 1,302 of 37,903 metacells = 3.4%, and a fully
+patient-driven link reaches only about 14%. The rule as written is dead
+code. My recommendation is enrichment over that patient's baseline share
+rather than an absolute fraction, but this is Ted's call and he has not
+made it.
+
+## Standing rules that bit us on this stage
+
+- **Memory.** `ulimit -v` is **unlimited** on these nodes (measured, job
+  11799651, 754 GB node) — address space is never the ceiling, the
+  cgroup `--mem` is. `sacct` MaxRSS misses transient peaks: job 11797522
+  died of OOM at `--mem=64G` while MaxRSS recorded only 20.09G. Size
+  topics jobs off the data, not off a previous MaxRSS.
+- **Feather orientation.** The toolkit names a file `A_vs_B` when the
+  array is **B rows x A columns**, and the trailing name column is named
+  after the **rows**. This reads backwards from the filename and has
+  already cost one job.
+- **conda env contamination.** `activate.d` hooks prepend
+  `LD_LIBRARY_PATH` with no `deactivate.d`, so pollution survives
+  `conda deactivate`; spack python can sit ahead of conda on `PATH`, and
+  `--export=ALL` carries the submitting shell's PATH into the job. Call
+  `b2_clean_env` (now in `slurm/build2_lib.sh`) in every new sbatch.
+- **`b2_sha256_check` dies internally** — a trailing `|| b2_die` is dead
+  code and `|| true` cannot catch it.
+- Config is sourced **after** the environment in `b2_init`, so env-var
+  overrides of config values are silently ignored. Refusal tests must
+  use variant config files, not env overrides.
+- `tests/check_b2_functions_defined.sh` statically checks that every
+  `b2_*` call in `slurm/aml_*.sbatch` resolves to a definition in the
+  library. Add new AML scripts to it.
+
+## Housekeeping
+
+- `conda env remove -p /home/groups/MaxsonLab/braun/miniconda3/envs/ctdb`
+  — the `ctdb` env was a wrong turn (latest packages instead of the
+  proven stack) and is superseded by `scplus-ctdb`, a clone of
+  `scenicplus` plus `python-flatbuffers`.
+- Each AML script's usage line should gain the required `cd $RUN_DIR`.
+  `b2_init` already enforces it; only the documentation is missing.
+
+## Paths
+
+- repo on ARC: `/home/groups/MaxsonLab/braun/analysis/scenicplus-aml`
+- RUN_DIR: `/home/groups/MaxsonBraunScratch/braunt/scenicplus_aml`
+- SSD working copy: this folder's `repo/`
+- test venv: `$HOME/fxenv`; pristine build2 copy: `$HOME/pristine`
+- suites: `tests/test_aml_sbatch.sh` (31/0), `tests/test_aml.sh` (39/0),
+  core (82/3 baseline)
+
+Ted runs every ARC transfer and submission himself. Hand him the rsync
+or sbatch line to paste; never attempt to log in.
