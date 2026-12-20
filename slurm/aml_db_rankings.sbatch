@@ -57,16 +57,21 @@ free -g | sed 's/^/  /'
 echo "=== the scores db is an intermediate from a FAILED job: check before reuse ==="
 python - "$SCORES" "$CTDB_EXPECT_MOTIFS" "$EXPECT_ATAC_PEAKS" <<'PYEOF' || b2_die "scores db did not verify"
 import sys, pyarrow.ipc
+# ORIENTATION. The toolkit names a file A_vs_B when the array is B ROWS by A
+# COLUMNS, and the trailing name column is named after the ROWS. So
+# <prefix>.motifs_vs_regions.scores.feather holds one row per REGION and one
+# column per MOTIF, with a 'regions' name column -- the opposite of what the
+# filename reads like. SCREEN's regions_vs_motifs.rankings.feather is the same
+# rule the other way: 1,837,304 region columns and a 'motifs' name column.
 p, want_motifs, want_regions = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 r = pyarrow.ipc.open_file(p)
 names = r.schema.names
 n_rows = sum(r.get_batch(i).num_rows for i in range(r.num_record_batches))
-# layout: one row per motif, one column per region plus a name column
-n_region_cols = len(names) - 1
-print(f"  rows (motifs)   : {n_rows:,}   expected {want_motifs:,}")
-print(f"  columns         : {len(names):,} = {n_region_cols:,} regions + 1 name column")
-print(f"  name column     : {names[-1]!r}")
-ok = (n_rows == want_motifs) and (n_region_cols == want_regions)
+n_motif_cols = len(names) - 1
+print(f"  rows (regions)  : {n_rows:,}   expected {want_regions:,}")
+print(f"  columns         : {len(names):,} = {n_motif_cols:,} motifs + 1 name column")
+print(f"  name column     : {names[-1]!r}   expected 'regions'")
+ok = (n_rows == want_regions) and (n_motif_cols == want_motifs) and names[-1] == "regions"
 print("  VERDICT         :", "intact" if ok else "DOES NOT MATCH THE RUN THAT SHOULD HAVE MADE IT")
 sys.exit(0 if ok else 1)
 PYEOF
