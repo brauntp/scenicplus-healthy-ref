@@ -64,6 +64,48 @@ pyarrow reader as the prebuilt. SHA256SUMS over all three feathers is in
    report. That belongs with the SCENIC+ stage, and must exist before
    anyone reads the first enrichment output.
 
+## Where the DAR region sets actually are, and which is which
+
+The DAR stage writes TWO levels, both at the same timestamp, and only one
+matches the checksums of record:
+
+- `03_dar/staging/DARs_lineage/` -- the candidate pool, **20,000 regions per
+  lineage**.
+- `01_atac/region_sets/DARs_lineage/` -- the final **top 5,000 by effect
+  size**, re-sorted by coordinate. These nine match
+  `03_dar/DARs_lineage.SHA256SUMS` and the SSD copy. **This is the set A7
+  specifies and the one every documented figure rests on.**
+
+Tell them apart by line count or checksum, never by the directory name:
+`03_dar/staging/` reads like the DAR stage's own output and is the one that
+does NOT match. Their rank ids differ too (staging cDC starts at cDC_135,
+the final set at cDC_617), because the 5,000 are chosen by effect size and
+then re-sorted.
+
+The 20,000-region pool is a legitimate intermediate, not debris. Three
+quarters of each lineage's differential regions are discarded at the cut, so
+that pool may be the better input for some later questions. Using it would
+be a change to A7 and is Ted's call, but a future session should not have to
+find out it exists.
+
+## Region-arm coverage: run and verified on ARC
+
+`01_db_region_arm/dar_lineage.{per_region.csv,by_set.csv,summary.json}` in
+the run directory, from the sha-pinned audit at
+`01_db_audit_local/peak_overlap_audit.per_peak.csv`
+(`207283886f...`) and `01_atac/region_sets/DARs_lineage`.
+
+Reproduces every documented figure: 45,000 slots, 36,714 representable,
+0.8159, cDC worst at 0.748, 40,268 distinct regions, 7,580 distinct
+unusable, 0 not in the audit.
+
+## One stray path in the run directory
+
+`01_db_characterize_celltype_only/01_db_characterize/` holds authoritative
+characterize content at a path that reads like the superseded run's child.
+It carries the correction note; it should not be cited, and could be removed
+once confirmed to duplicate the top-level `01_db_characterize/`.
+
 ## What the topics stage needs
 
 Five scripts are still healthy-shaped and have had no AML pass:
