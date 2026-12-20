@@ -34,28 +34,35 @@ scores feather; `regions_vs_motifs.rankings.feather` has 565,843 columns
 pyarrow reader as the prebuilt. SHA256SUMS over all three feathers is in
 `01_db_custom/`.
 
-## Two defects to clear BEFORE topics output is read
+## Both A6 output defects are CLEARED (commit `5ef5da9`)
 
-These are not blockers for submitting topics, but both will mislead a
-reader of an existing output folder, so clear them early.
+1. **`characterize_dropped.py` no longer prints a verdict.** It printed
+   "CUSTOM DATABASE JUSTIFIED" from the unmatched +0.152 while
+   `reanalyze_dropped.py` printed "PRECOMPUTED DATABASE IS ADEQUATE" from
+   the prevalence-matched -0.0265 into the same folder. It now labels its
+   table as UNMATCHED and names `reanalyze_dropped.py` as the verdict's
+   source; `summary.json` carries `verdict: null` plus `verdict_source`.
+   `tests/check_aml_chardropped.py` fails if a verdict line returns.
+   The log already on ARC is hash-pinned in `SHA256SUMS` and was not
+   edited; `04_db/CORRECTION_characterize_verdict.md` goes beside it.
 
-1. **`04_db/characterize_dropped.py` prints a verdict off the wrong
-   statistic.** It emits "CUSTOM DATABASE JUSTIFIED" from the naive
-   +0.152 effect, while `reanalyze_dropped.py` in the same output folder
-   emits "PRECOMPUTED DATABASE IS ADEQUATE" from the matched -0.0265.
-   The matched reading is the one the decision rested on (cell-type
-   -0.0265, p=4.4e-23; by-patient -0.0459, p=3.3e-66; healthy's own
-   comparator -0.0195). The naive verdict should not be printed at all,
-   or should be labelled as the unmatched comparison it is.
+2. **`04_db/region_arm_coverage.py` writes the per-region flag.** One row
+   per distinct region with `healthy_arm`: `measurable`,
+   `unmeasurable_in_prebuilt_db` (never "absent"), or `not_in_audit`,
+   which is fatal rather than defaulting to measurable. Joins on
+   COORDINATES; the BED name column is a within-set rank id (`NK_187`)
+   and differs for the same region in every set.
 
-2. **The 7,580 discovery-only regions have no per-region flag.** DAR
-   regions are 81.59% representable in the prebuilt database (worst in
-   cDC at 74.8%), so 7,580 distinct regions can be scored in the
-   discovery arm and not in the comparison arm. They are *unmeasurable
-   in healthy*, NOT *absent in healthy*, and nothing in the output
-   currently distinguishes those. This flag must exist before anyone
-   reads the first enrichment table, or the natural misreading is
-   "AML-specific element".
+   Run against the nine DAR sets and the sha-pinned audit it reproduces
+   every documented figure: 45,000 slots, 36,714 representable, 0.8159,
+   cDC worst at 0.748, 7,580 distinct unusable regions, 40,268 distinct
+   regions, 0 not in the audit. Slot counts and distinct-region counts
+   are reported separately and must never be quoted as one: 8,286
+   unusable slots are 7,580 distinct regions.
+
+   **Still to do:** wire the `healthy_arm` column into the enrichment
+   report. That belongs with the SCENIC+ stage, and must exist before
+   anyone reads the first enrichment output.
 
 ## What the topics stage needs
 
