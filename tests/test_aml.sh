@@ -62,7 +62,7 @@ done
 # A trailing comment is allowed: `VAR=   # OPEN: ...` still assigns empty in sh.
 cfg_empty() { grep -Eq "^$1=[[:space:]]*(#.*)?$" "$SRC/config/aml.env"; }
 cfg_set()   { grep -Eq "^$1=[^[:space:]#]" "$SRC/config/aml.env"; }
-for k in TOPIC_MALLET_MEMORY STAGE27_H5AD; do
+for k in TOPIC_MALLET_MEMORY STAGE27_H5AD TOPIC_GRID_SIGNED_OFF; do
     expect 0 "aml_env_leaves_${k}_open" cfg_empty "$k"
 done
 for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT DAR_MAJORITY_SOURCE DAR_UNMAPPED_RULE \
@@ -100,6 +100,27 @@ expect 0 pilot_gates_in_scope grep -q -- '--expect-cells "\$EXPECT_ATAC_CELLS_IN
 expect 0 pilot_gates_in_file grep -q -- '--expect-cells-in-file "\$EXPECT_ATAC_CELLS"' "$PILOT"
 expect 0 pilot_calls_clean_env grep -q 'b2_clean_env "\$SCPLUS_ENV"' "$PILOT"
 expect 0 pilot_usage_has_cd grep -q 'cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_aml' "$PILOT"
+
+echo "== A7 topics grid array: gates, A3 set, sign-off ==" | tee -a "$LOG"
+ARR="$SRC/slurm/aml_topics_array.sbatch"
+# The array is the expensive step: ten tasks, each up to the 36 h batch limit.
+# Each of these is a refusal that has to survive a careless edit.
+expect 0 array_gates_g1 grep -q 'b2_require_gate "\$RUN_DIR/\$D_ENV/G1_RESULT.txt" "G1 PASS"' "$ARR"
+expect 0 array_gates_every_pilot_task grep -q 'pilot task \$cfg has no summary' "$ARR"
+expect 0 array_gates_pilot_done grep -q 'TOPIC PILOT DONE' "$ARR"
+expect 0 array_gates_grid_signoff grep -q 'TOPIC_GRID_SIGNED_OFF is empty' "$ARR"
+expect 0 array_gates_signoff_matches_grid grep -q 'The grid changed after it was signed off' "$ARR"
+expect 0 array_passes_exclusion grep -q -- '--exclude-obs-values' "$ARR"
+expect 0 array_gates_in_scope grep -q -- '--expect-cells "\$EXPECT_ATAC_CELLS_IN_SCOPE"' "$ARR"
+expect 0 array_gates_in_file grep -q -- '--expect-cells-in-file "\$EXPECT_ATAC_CELLS"' "$ARR"
+expect 0 array_calls_clean_env grep -q 'b2_clean_env "\$SCPLUS_ENV"' "$ARR"
+expect 0 array_usage_has_cd grep -q 'cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_aml' "$ARR"
+# The array reads the MEASURED heap, never the pilot's own generous request.
+expect 0 array_heap_is_measured_key grep -q 'mm="\$TOPIC_MALLET_MEMORY"' "$ARR"
+array_no_pilot_heap() { ! grep -q 'TOPIC_PILOT_MALLET_MEMORY' "$ARR"; }
+expect 0 array_does_not_read_pilot_heap array_no_pilot_heap
+# Scratch must not collide with the pilot's, nor between array tasks.
+expect 0 array_scratch_per_task grep -q 'amltopics\.\${SLURM_ARRAY_JOB_ID' "$ARR"
 
 echo "== A3 cell exclusion in run_cistopic.py ==" | tee -a "$LOG"
 expect 0 cell_exclusion_fixtures "$PY" "$SRC/tests/check_cell_exclusion.py" "$RUN/cellexcl"

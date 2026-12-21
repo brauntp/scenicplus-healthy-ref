@@ -351,5 +351,69 @@ expect_nz aml_db_rankings_rejects_missing_scores "scores db not found" \
 if [[ -e "$RD/01_db_custom" ]]; then bad "aml_db_rankings_leaves_no_debris"
 else ok "aml_db_rankings_leaves_no_debris"; fi
 
+echo "== A7: the grid array's gates, run for real ==" | tee -a "$LOG"
+# Grep cannot tell a live refusal from a comment that mentions one. These drive
+# the real script. Every gate below fires BEFORE any python or MALLET, so they
+# run here without an LDA environment.
+cat >> "$CODE/config/aml.fixture.env" <<EOF
+D_TOPICS=04_topics
+EXPECT_ATAC_CELLS=1700
+EXPECT_ATAC_PEAKS=150
+TOPIC_PILOT_MATRIX="50:20:16 50:60:32"
+TOPIC_GRID="4 6"
+TOPIC_GRID_SIGNED_OFF=
+TOPIC_MALLET_MEMORY=
+TOPIC_PY_RESERVE_GB=1
+TOPIC_SCRATCH_MIN_GB=0
+TOPIC_N_ITER=5
+TOPIC_ALPHA=50
+TOPIC_ALPHA_BY_TOPIC=True
+TOPIC_ETA=0.1
+TOPIC_ETA_BY_TOPIC=False
+TOPIC_SEED=555
+CISTOPIC_OBJ_GUARD_REL=01_atac/cistopic_obj.pkl
+EOF
+( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm cfg_topics )
+AR() { bash -c "cd '$RD' && SLURM_ARRAY_TASK_ID=${1:-0} bash '$CODE/slurm/aml_topics_array.sbatch'"; }
+cfg_set_key() {   # cfg_set_key KEY VALUE -- rewrite one key in the fixture config
+    python3 - "$CODE/config/aml.fixture.env" "$1" "$2" <<'PY'
+import re, sys
+p, k, v = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(p).read()
+new = re.sub(rf'(?m)^{re.escape(k)}=.*$', f'{k}={v}', s)
+assert new != s or f'{k}={v}' in s, f'{k} not found in fixture config'
+open(p, 'w').write(new)
+PY
+    ( cd "$CODE" && git add -A && git -c user.name=t -c user.email=t@t commit -qm "cfg $1" )
+}
+
+# gate 2: the pilot has not run
+expect_nz array_refuses_without_pilot "has no summary" AR
+# a pilot directory that exists but did not finish is not a pass
+mkdir -p "$RD/04_topics/pilot/K50_i20_t16" "$RD/04_topics/pilot/K50_i60_t32"
+printf 'TOPIC PILOT FAILED rc=1\n' > "$RD/04_topics/pilot/K50_i20_t16/pilot_summary.txt"
+printf 'TOPIC PILOT DONE\n'       > "$RD/04_topics/pilot/K50_i60_t32/pilot_summary.txt"
+expect_nz array_refuses_failed_pilot_task "did not finish" AR
+printf 'TOPIC PILOT DONE\n' > "$RD/04_topics/pilot/K50_i20_t16/pilot_summary.txt"
+
+# gate 3: the grid is not signed off
+expect_nz array_refuses_unsigned_grid "TOPIC_GRID_SIGNED_OFF is empty" AR
+# signed off, but for a DIFFERENT grid than the config now holds
+cfg_set_key TOPIC_GRID_SIGNED_OFF '"4 6 8"'
+expect_nz array_refuses_signoff_mismatch "grid changed after it was signed off" AR
+cfg_set_key TOPIC_GRID_SIGNED_OFF '"4 6"'
+
+# an index outside the signed-off grid is a refusal, not a silent no-op. This
+# runs while the heap is still empty on purpose: the index check sits earlier,
+# so a pass here proves the index gate fired and not the heap one.
+expect_nz array_refuses_index_past_grid "outside TOPIC_GRID" AR 7
+# gate: the measured heap is still empty, so the job must not guess one
+expect_nz array_refuses_empty_heap "TOPIC_MALLET_MEMORY must look like" AR
+# every run above was a refusal, so no output directory may exist yet. (Once the
+# gates pass the job SHOULD create one, so this check belongs here and nowhere
+# later.)
+if [[ -e "$RD/04_topics/models" ]]; then bad "array_leaves_no_debris"
+else ok "array_leaves_no_debris"; fi
+
 echo "== result: $N_PASS passed, $N_FAIL failed" | tee -a "$LOG"
 [[ "$N_FAIL" == 0 ]]
