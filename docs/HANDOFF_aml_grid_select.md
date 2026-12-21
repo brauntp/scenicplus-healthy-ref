@@ -19,14 +19,19 @@ built.
 | A3 cell exclusion in `run_cistopic.py` | built, 26 fixture assertions, 5 mutants caught |
 | topic timing/heap pilot | DONE — array job 11800724, four tasks, all COMPLETED |
 | `TOPIC_MALLET_MEMORY`, `TOPIC_GRID_SIGNED_OFF` | decided from the pilot, in `config/aml.env` |
-| topic K-grid array | built and gated; **check whether it has been submitted** |
+| topic K-grid array | **SUBMITTED AND RUNNING** (Ted, 2026-12-21 ~12:15 PT) |
 | select, binarize, scenicplus | still healthy-shaped, NOT started |
 
-The grid may or may not be running. Do not assume: check first.
+The grid was submitted on 2026-12-21 and was running at the time of writing.
+Its array job id is not recorded here -- get it, and the current state, from:
 
     cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_aml
-    ls 04_topics/models 2>/dev/null
     sacct -S 2026-12-21 -u $USER --format=JobID%-18,JobName%-18,State,Elapsed | grep -i topics
+    ls 04_topics/models 2>/dev/null
+
+Expect ten K<N> directories when it finishes. Conservative projection put the
+worst task (K=100) at 25.7 h, so allow for a long wait; `sacct` is the
+authoritative status, not an empty `squeue`.
 
 ## What the pilot measured, and why it was worth four tasks
 
