@@ -62,11 +62,12 @@ done
 # A trailing comment is allowed: `VAR=   # OPEN: ...` still assigns empty in sh.
 cfg_empty() { grep -Eq "^$1=[[:space:]]*(#.*)?$" "$SRC/config/aml.env"; }
 cfg_set()   { grep -Eq "^$1=[^[:space:]#]" "$SRC/config/aml.env"; }
-for k in TOPIC_MALLET_MEMORY STAGE27_H5AD TOPIC_GRID_SIGNED_OFF; do
+for k in STAGE27_H5AD; do
     expect 0 "aml_env_leaves_${k}_open" cfg_empty "$k"
 done
 for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT DAR_MAJORITY_SOURCE DAR_UNMAPPED_RULE \
-         TOPIC_PILOT_MALLET_MEMORY TOPIC_PILOT_MATRIX TOPIC_PILOT_MEM TOPIC_PILOT_TIME TOPIC_PY_RESERVE_GB; do
+         TOPIC_PILOT_MALLET_MEMORY TOPIC_PILOT_MATRIX TOPIC_PILOT_MEM TOPIC_PILOT_TIME TOPIC_PY_RESERVE_GB \
+         TOPIC_MALLET_MEMORY TOPIC_GRID_SIGNED_OFF; do
     expect 0 "aml_env_records_decided_${k}" cfg_set "$k"
 done
 
