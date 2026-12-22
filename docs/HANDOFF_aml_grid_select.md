@@ -19,19 +19,65 @@ built.
 | A3 cell exclusion in `run_cistopic.py` | built, 26 fixture assertions, 5 mutants caught |
 | topic timing/heap pilot | DONE — array job 11800724, four tasks, all COMPLETED |
 | `TOPIC_MALLET_MEMORY`, `TOPIC_GRID_SIGNED_OFF` | decided from the pilot, in `config/aml.env` |
-| topic K-grid array | **SUBMITTED AND RUNNING** (Ted, 2026-12-21 ~12:15 PT) |
+| topic K-grid array | **COMPLETE** -- job 11802798, ten tasks, all COMPLETED |
 | select, binarize, scenicplus | still healthy-shaped, NOT started |
 
-The grid was submitted on 2026-12-21 and was running at the time of writing.
-Its array job id is not recorded here -- get it, and the current state, from:
+MEASURED, job 11802798, ten tasks all COMPLETED, no timeouts. Elapsed by K:
 
-    cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_aml
-    sacct -S 2026-12-21 -u $USER --format=JobID%-18,JobName%-18,State,Elapsed | grep -i topics
-    ls 04_topics/models 2>/dev/null
+    K=10   5.37 h     K=40   8.38 h     K=80   11.63 h    K=150  15.46 h
+    K=20   6.64 h     K=50   9.30 h     K=100  12.36 h
+    K=30   7.84 h     K=60   9.90 h     K=125  14.11 h
 
-Expect ten K<N> directories when it finishes. Conservative projection put the
-worst task (K=100) at 25.7 h, so allow for a long wait; `sacct` is the
-authoritative status, not an empty `squeue`.
+Worst task K=150 at 15.46 h against the 36 h cap -- 43% of the limit, 20.5 h
+headroom. 101 task-hours in total, 32 CPUs each. Elapsed is MONOTONIC in K
+across all ten.
+
+Every one of the ten manifests reports the same input: n_cells 294,474,
+n_cells_in_file 313,016, n_cells_excluded 18,542, nnz_binary 2,137,553,859.
+Ten tasks reading one pinned h5ad must agree exactly, and they do, so A3 held
+across the whole grid.
+
+## What the projection got right, and where it did not
+
+This is the only direct test of the pilot's fixed/marginal method, so it is
+worth recording rather than rediscovering.
+
+| K | actual | projected | error |
+|---|---|---|---|
+| 10 | 5.37 h | 5.7 | +6% |
+| 20 | 6.64 | 7.2 | +8% |
+| 30 | 7.84 | 8.3 | +6% |
+| 40 | 8.38 | 9.0 | +7% |
+| 50 | 9.30 | 9.8 | +5% |
+| 60 | 9.90 | 10.7 | +8% |
+| 80 | 11.63 | 14.6 | **+25%** |
+| 100 | 12.36 | 16.3 | **+32%** |
+| 125 | 14.11 | 14.4 | +2% |
+| 150 | 15.46 | 15.8 | +2% |
+
+1. **The method transfers.** Outside K=80 and K=100 the projection was +2% to
+   +8% and always slightly conservative, from two pilot tasks differing only in
+   iteration count. Fit fixed and marginal at one K, scale the healthy K-shape,
+   project: that is a reusable recipe, and it is what made keeping the full
+   ten-value grid defensible.
+
+2. **The K=150 bracket resolved to the honest end, not the cautious one.**
+   The pilot could not separate fixed from marginal at K=150 and gave 16.1 h
+   (healthy K-shape) and 24.9 h (conservative). Actual 15.46 h. So the fixed
+   cost DOES grow with K, roughly 6,070 s at K=150 against 4,753 s at K=50.
+   Planning against the conservative figure was right; believing it would have
+   been wrong.
+
+3. **Healthy's per-K curve has about 15% scatter at individual points.** The
+   +25% and +32% misses at K=80 and K=100 trace to healthy's own measurements:
+   its K=100 marginal (53.65 s/iter) sits ABOVE its K=125 (46.56), an inversion
+   flagged as node variance when the curve was fitted. The AML grid is cleanly
+   monotonic in K, so that inversion was noise in the healthy numbers and not
+   behaviour of MALLET. Use healthy's curve for SHAPE; do not trust an
+   individual point to better than ~15%.
+
+Practical consequence: there is far more headroom than the conservative reading
+suggested. A future grid with more K values, or more iterations, has room.
 
 ## What the pilot measured, and why it was worth four tasks
 
@@ -59,10 +105,11 @@ Separating fixed from marginal needs two iteration counts at one K, which is why
 - In-scope corpus: **294,474 cells of 313,016, 18,542 excluded, nnz
   2,137,553,859** = 3.618x the healthy corpus.
 
-STATED LIMIT: K=150 ran at one iteration count only, so its fixed and marginal
-are NOT separable. Two readings bracket it at 16.1 h and 24.9 h. The grid is
-signed off against the conservative one, under which the worst task (K=100) is
-25.7 h against the 36 h cap.
+STATED LIMIT AT THE TIME, NOW RESOLVED: K=150 ran at one iteration count only,
+so its fixed and marginal were not separable, and two readings bracketed it at
+16.1 h and 24.9 h. The grid was signed off against the conservative one. The
+grid itself then came in at 15.46 h for K=150 -- see the projection section
+below, which is the evidence for reusing this method.
 
 ## The A3 set, and the thing that will bite at select
 
