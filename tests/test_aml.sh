@@ -60,14 +60,13 @@ done
 # PAIR_MEM were set from the 2026-12-18 dry run's MEASURED figures, and the two
 # A10 definitions from Ted's 2026-12-17 approval.
 # A trailing comment is allowed: `VAR=   # OPEN: ...` still assigns empty in sh.
-cfg_empty() { grep -Eq "^$1=[[:space:]]*(#.*)?$" "$SRC/config/aml.env"; }
 cfg_set()   { grep -Eq "^$1=[^[:space:]#]" "$SRC/config/aml.env"; }
-for k in STAGE27_H5AD; do
-    expect 0 "aml_env_leaves_${k}_open" cfg_empty "$k"
-done
+# None is open for a script that exists: STAGE27_H5AD, the last one, was decided
+# 2026-12-22 (the covariates are in the pinned atac.h5ad).
 for k in PAIR_MAX_DENSE_GB PAIR_MEM A10_SUPPORTING_METACELL_DEF A10_WITHIN_PATIENT_STAT DAR_MAJORITY_SOURCE DAR_UNMAPPED_RULE \
          TOPIC_PILOT_MALLET_MEMORY TOPIC_PILOT_MATRIX TOPIC_PILOT_MEM TOPIC_PILOT_TIME TOPIC_PY_RESERVE_GB \
-         TOPIC_MALLET_MEMORY TOPIC_GRID_SIGNED_OFF; do
+         TOPIC_MALLET_MEMORY TOPIC_GRID_SIGNED_OFF \
+         STAGE27_H5AD STAGE27_H5AD_SHA256 ATAC_LABELS_OBS_COL TOPIC_QC_F1_REPORT_ONLY; do
     expect 0 "aml_env_records_decided_${k}" cfg_set "$k"
 done
 

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# =============================================================================
+# tests/test_aml_select.sh -- the AML select stage, end to end, on synthetic data
+# =============================================================================
+#   tests/test_aml_select.sh <new run dir> <PYTHON BINARY>
+#
+# Runs the REAL aml_topics_array.sbatch and then the REAL aml_topics_select.sbatch
+# (bash, no SLURM; pycisTopic and MALLET stubbed as in tests/test_topics.sh) under
+# the REAL config/aml.env with only paths, pins, counts and grid replaced. Then:
+# outputs recomputed independently, every refusal, and the python-level refusals.
+# Refuses if <run dir> exists.
+# =============================================================================
+set -uo pipefail
+RUN="${1:?usage: test_aml_select.sh <new run dir> <PYTHON BINARY>}"
+PY="${2:?PYTHON BINARY}"
+[[ -e "$RUN" ]] && { echo "refusing: $RUN exists"; exit 2; }
+[[ -x "$PY" ]] || { echo "refusing: python '$PY' not executable"; exit 2; }
+SRC="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$RUN"; RUN="$(cd "$RUN" && pwd)"
+CODE="$RUN/code"; RD="$RUN/run"; FX="$SRC/tests/fixtures_aml_select.py"
+N_PASS=0; N_FAIL=0
+ok()  { echo "PASS  $*"; N_PASS=$((N_PASS+1)); }
+bad() { echo "FAIL  $*"; N_FAIL=$((N_FAIL+1)); }
+
+mkdir "$CODE"
+( cd "$SRC" && tar --exclude=.git --exclude=__pycache__ -cf - . ) | ( cd "$CODE" && tar -xf - )
+commit() { ( cd "$CODE" && { [[ -d .git ]] || git init -q; } && git add -A && git -c user.name=t -c user.email=t@t commit -qm fx --allow-empty ); }
+"$PY" "$FX" make --root "$RUN" --code "$CODE" || { echo "fixture failed"; exit 2; }
+commit
+export B2_CODE="$CODE" B2_ENV="$CODE/config/aml.fixture.env" STUB_CALL_LOG="$RUN/stub_calls.jsonl"
+export TOPIC_SCRATCH_ROOT="$RUN/node_scratch"
+SELECT="$CODE/slurm/aml_topics_select.sbatch"
+SEL="$RD/04_topics/selection"
+
+echo "== the real config carries the three 2026-12-22 decisions =="
+val() { bash -c "set -a; source '$SRC/config/aml.env'; printf '%s' \"\${$1-UNSET}\""; }
+is()  { [[ "$(val "$2")" == "$3" ]] && ok "$1" || bad "$1 (got '$(val "$2")')"; }
+is covariates_are_the_pinned_A1_file STAGE27_H5AD "$(val ATAC_H5AD)"
+is covariate_pin_is_the_A1_pin STAGE27_H5AD_SHA256 "$(val ATAC_H5AD_SHA256)"
+is label_is_an_obs_column ATAC_LABELS_OBS_COL granja_predicted_celltype
+is f1_is_report_only TOPIC_QC_F1_REPORT_ONLY 1
+is patient_auto_exclude_stays_0 TOPIC_PATIENT_AUTO_EXCLUDE 0
+
+echo "== refusals: each names its reason and leaves no output directory =="
+refuse() {   # refuse NAME PATTERN [KEY=VALUE ...]  -- overrides go in a variant config
+    local name="$1" pat="$2"; shift 2
+    local cfg="$CODE/config/aml.fx.$name.env" rc
+    cp "$CODE/config/aml.fixture.env" "$cfg"; printf '%s\n' "$@" >> "$cfg"; commit
+    ( cd "$RD" && B2_ENV="$cfg" bash "$SELECT" ) > "$RUN/out_$name.txt" 2>&1; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt" && [[ ! -e "$SEL" ]]; then ok "$name"
+    else bad "$name (exit $rc, selection dir: $([[ -e $SEL ]] && echo CREATED || echo none))"; tail -4 "$RUN/out_$name.txt"; fi
+}
+refuse no_models_yet "no models directory"
+i=0
+for K in 4 6 8; do
+    ( cd "$RD" && SLURM_ARRAY_TASK_ID=$i SLURM_CPUS_PER_TASK=2 SLURM_JOB_ID=$((100+i)) bash "$CODE/slurm/aml_topics_array.sbatch" ) > "$RUN/out_array_$K.txt" 2>&1 \
+        && ok "array_K$K (the real grid job trains the fixture model)" || { bad "array_K$K"; tail -5 "$RUN/out_array_$K.txt"; }
+    i=$((i+1))
+done
+"$RUN/fake_conda/envs/scenicplus/bin/python" "$FX" plant --root "$RUN" || bad plant
+refuse wrong_cells_in_scope "manifest n_cells=" EXPECT_ATAC_CELLS_IN_SCOPE=241
+refuse wrong_cells_in_file "manifest n_cells_in_file=" EXPECT_ATAC_CELLS=999
+refuse different_exclusion "manifest exclude_obs_values=" 'EXCLUDE_SPECIMENS="S3b"'
+refuse empty_exclusion "EXCLUDE_SPECIMENS is empty" EXCLUDE_SPECIMENS=
+refuse different_iterations "manifest n_iter=" TOPIC_N_ITER=499
+refuse grid_model_missing "grid model K=10 incomplete" 'TOPIC_GRID="4 6 8 10"'
+refuse wrong_input_pin "sha256 MISMATCH" "ATAC_H5AD_SHA256=$(printf '0%.0s' {1..64})"
+refuse covariate_pin_differs "two pins differ" "STAGE27_H5AD_SHA256=$(printf '0%.0s' {1..64})"
+refuse covariates_unset "STAGE27_H5AD is empty" STAGE27_H5AD=
+refuse label_unset "ATAC_LABELS_OBS_COL is empty" ATAC_LABELS_OBS_COL=
+refuse f1_setting_invalid "must be 0 or 1" TOPIC_QC_F1_REPORT_ONLY=yes
+refuse patient_auto_exclude_on "A7 requires 0" TOPIC_PATIENT_AUTO_EXCLUDE=1
+refuse patient_report_off "to be reported" TOPIC_PATIENT_DOMINANCE_REPORT=0
+M="$RD/04_topics/models/K8/lda_manifest.tsv"; cp "$M" "$RUN/K8_manifest.saved"
+sed -i 's/^nnz_binary\t.*/nnz_binary\t1/' "$M"
+refuse one_model_other_input "K=8 manifest nnz_binary='1'"
+cp "$RUN/K8_manifest.saved" "$M"
+mkdir -p "$RD/01_atac"; touch "$RD/01_atac/cistopic_obj.pkl"
+refuse guard_path_exists "GUARD:"
+rm -r "$RD/01_atac"
+mv "$RD/00_env_check/G1_RESULT.txt" "$RUN/G1.saved"
+refuse g1_missing "gate marker missing"
+mv "$RUN/G1.saved" "$RD/00_env_check/G1_RESULT.txt"
+
+echo "== a failing step fails the job and leaves no checkpoint =="
+fails_midway() {   # fails_midway NAME PATTERN CONFIG -- partial output is moved aside
+    ( cd "$RD" && B2_ENV="$3" bash "$SELECT" ) > "$RUN/out_$1.txt" 2>&1; local rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$2" "$RUN/out_$1.txt" && [[ ! -e "$SEL/SELECTION_CHECKPOINT.txt" ]]; then ok "$1"
+    else bad "$1 (exit $rc)"; tail -4 "$RUN/out_$1.txt"; fi
+    [[ -e "$SEL" ]] && mv "$SEL" "$RUN/partial_$1"
+}
+sed 's/^ATAC_LABELS_OBS_COL=.*/ATAC_LABELS_OBS_COL=nosuchlabel/' "$B2_ENV" > "$CODE/config/aml.fx.badlabel.env"; commit
+fails_midway topic_qc_failure_stops_job "obs column 'nosuchlabel' not found" "$CODE/config/aml.fx.badlabel.env"
+P="$RD/04_topics/models/K4/Topic4.pkl"; cp "$P" "$RUN/K4.saved"; printf 'x' >> "$P"
+fails_midway altered_model_file_stops_job "!= lda_manifest" "$B2_ENV"
+cp "$RUN/K4.saved" "$P"
+
+echo "== the job itself =="
+( cd "$RD" && bash "$SELECT" ) > "$RUN/out_select.txt" 2>&1 \
+    && ok "select exit 0" || { bad "select exit 0"; tail -15 "$RUN/out_select.txt"; }
+grep -q '"binarize_topics"' "$STUB_CALL_LOG" && bad "select called binarize_topics" || ok "select never calls binarize_topics"
+"$PY" "$FX" check --root "$RUN" > "$RUN/check.log" 2>&1 && ok "outputs: $(tail -1 "$RUN/check.log")" || { bad outputs; grep -v ^PASS "$RUN/check.log" | tail -20; }
+( cd "$RD" && bash "$SELECT" ) > "$RUN/out_again.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "refusing to overwrite" "$RUN/out_again.txt" && ok "second run refuses to overwrite" || bad "second run refuses to overwrite"
+
+echo "== python-level refusals, label sources, Gini =="
+"$PY" "$FX" cli --root "$RUN" --code "$CODE" > "$RUN/cli.log" 2>&1 && ok "cli: $(tail -1 "$RUN/cli.log")" || { bad cli; grep -v ^PASS "$RUN/cli.log" | tail -20; }
+
+echo "== result: $N_PASS passed, $N_FAIL failed"
+[[ "$N_FAIL" == 0 ]]

@@ -35,7 +35,8 @@ matplotlib.use("Agg")
 
 sys.dont_write_bytecode = True      # importing run_cistopic must not write __pycache__ into the clone
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_cistopic import die, h5ad_axis_names, log, sha256_file  # noqa: E402
+from run_cistopic import (die, exclusion_text, h5ad_scope_names, log,  # noqa: E402
+                          parse_exclude_specs, sha256_file)
 
 METRICS = ["Minmo_2011", "loglikelihood", "Cao_Juan_2009", "Arun_2010"]
 # stored-column name on model.metrics, and the direction pycisTopic optimises
@@ -59,7 +60,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the K grid (TOPIC_GRID); a missing or extra K is a hard stop")
     ap.add_argument("--h5ad", default=None,
                     help="02 atac.h5ad: model cell/region names must equal its "
-                         "obs/var names exactly")
+                         "obs/var names exactly (obs after --exclude-obs-values)")
+    ap.add_argument("--exclude-obs-values", action="append", default=[],
+                    metavar="KEY=V1,V2",
+                    help="A3: the exclusion the models were trained with (same "
+                         "contract as run_cistopic.py). Needs --h5ad.")
+    ap.add_argument("--expect-cells", type=int, default=None,
+                    help="stop unless exactly this many cells are IN SCOPE")
+    ap.add_argument("--expect-cells-in-file", type=int, default=None,
+                    help="stop unless --h5ad itself holds exactly this many cells")
     ap.add_argument("--out-dir", required=True,
                     help="existing EMPTY directory for the report")
     ap.add_argument("--min-topics-coh", type=int, default=5,
@@ -171,6 +180,9 @@ def main() -> None:
         die(f"--out-dir {out} does not exist (the sbatch creates it fresh)")
     if any(out.iterdir()):
         die(f"--out-dir {out} is not empty; refusing to overwrite")
+    if not args.h5ad and (args.exclude_obs_values or args.expect_cells is not None
+                          or args.expect_cells_in_file is not None):
+        die("--exclude-obs-values/--expect-cells* need --h5ad")
     grid = list(args.expect_grid)
     if len(set(grid)) != len(grid):
         die(f"--expect-grid has duplicates: {grid}")
@@ -208,12 +220,18 @@ def main() -> None:
     for m in models[1:]:
         if list(m.cell_topic.columns) != ref_cells or list(m.topic_region.index) != ref_regions:
             die(f"model K={m.n_topic}: cell/region names differ from K={models[0].n_topic}")
+    scope_line = []
     if args.h5ad:
-        import h5py
-        with h5py.File(args.h5ad, "r") as f:
-            if h5ad_axis_names(f, "obs") != ref_cells or h5ad_axis_names(f, "var") != ref_regions:
-                die(f"model names differ from {args.h5ad} obs/var names")
-        log.info("model cell/region names == %s obs/var names", args.h5ad)
+        cells, regions, excluded, recs = h5ad_scope_names(
+            args.h5ad, parse_exclude_specs(args.exclude_obs_values),
+            args.expect_cells, args.expect_cells_in_file)
+        if cells != ref_cells or regions != ref_regions:
+            die(f"model names differ from {args.h5ad} obs/var names in scope "
+                f"({len(excluded)} cells excluded)")
+        log.info("model cell/region names == %s obs/var names (%d cells excluded)",
+                 args.h5ad, len(excluded))
+        scope_line = [f"cells excluded from {args.h5ad}: {len(excluded)} "
+                      f"({exclusion_text(recs)})"]
 
     df, recomputed, per_metric = metrics_table(models, args.min_topics_coh)
 
@@ -236,6 +254,7 @@ def main() -> None:
         "settings (identical across models): " + ", ".join(
             f"{s}={provdf[s].iloc[0]}" for s in SETTINGS),
         f"cells x regions: {len(ref_cells)} x {len(ref_regions)}",
+        *scope_line,
         "",
         f"evaluate_models proposed K: {proposed}",
         f"re-computed (this script, same formula): {recomputed}  "

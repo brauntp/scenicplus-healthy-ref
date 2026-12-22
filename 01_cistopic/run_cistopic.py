@@ -839,6 +839,61 @@ def parse_exclude_specs(specs):
     return out
 
 
+def exclusion_mask(path, exclude_specs):
+    """A3: (boolean keep-mask over the h5ad's cells, per-spec records).
+
+    The ONE implementation of --exclude-obs-values in 01_cistopic: the LDA
+    loader, topic_selection.py, topic_qc.py and --stage binarize all come here,
+    so the cells a model was trained on and the cells it is checked against are
+    decided by the same code. A value that matches no cell is a typo and stops."""
+    import numpy as np
+    obs = h5ad_obs_columns(path, sorted({k for k, _ in exclude_specs}))
+    keep_mask = np.ones(len(obs), dtype=bool)
+    records = []
+    for key, vals in exclude_specs:
+        col = obs[key].astype(str).str.strip().to_numpy()
+        per = {v: int((col == v).sum()) for v in vals}
+        missing = sorted(v for v, n in per.items() if n == 0)
+        if missing:
+            die(f"{path}: --exclude-obs-values {key}={missing} matched no cell. "
+                f"A value that excludes nothing is a typo, not a no-op. STOP.")
+        hit = np.isin(col, vals)
+        keep_mask &= ~hit
+        records.append({"key": key, "values": list(vals), "n_cells": int(hit.sum()),
+                        "per_value": per})
+    if not keep_mask.any():
+        die(f"{path}: the exclusion removed every cell.")
+    return keep_mask, records
+
+
+def h5ad_scope_names(path, exclude_specs=None, expect_cells=None,
+                     expect_cells_in_file=None):
+    """Names only, no matrix: what a model trained on `path` with these
+    exclusions must carry. -> (cells in scope in file order, regions,
+    set of excluded cell names, records)."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        cells = h5ad_axis_names(f, "obs")
+        regions = h5ad_axis_names(f, "var")
+    if expect_cells_in_file is not None and len(cells) != expect_cells_in_file:
+        die(f"{path}: {len(cells)} cells in the file, expected exactly "
+            f"{expect_cells_in_file} (gate on the FILE, before any exclusion)")
+    excluded, records = set(), []
+    if exclude_specs:
+        keep, records = exclusion_mask(path, exclude_specs)
+        excluded = {c for c, k in zip(cells, keep) if not k}
+        cells = [c for c, k in zip(cells, keep) if k]
+    if expect_cells is not None and len(cells) != expect_cells:
+        die(f"{path}: {len(cells)} cells IN SCOPE after excluding {len(excluded)}, "
+            f"expected exactly {expect_cells}")
+    return cells, regions, excluded, records
+
+
+def exclusion_text(records) -> str:
+    """The manifests' spelling of an exclusion: KEY=V1,V2;... or 'none'."""
+    return ";".join(f"{r['key']}={','.join(r['values'])}" for r in records) or "none"
+
+
 def load_h5ad_binary(path, layer: str = "X", expect_cells=None,
                      expect_regions=None, exclude_specs=None,
                      expect_cells_in_file=None):
@@ -909,23 +964,7 @@ def load_h5ad_binary(path, layer: str = "X", expect_cells=None,
     stats["exclusions"] = []
     per_region_in_file = None
     if exclude_specs:
-        obs = h5ad_obs_columns(path, sorted({k for k, _ in exclude_specs}))
-        keep_mask = np.ones(n_cells, dtype=bool)
-        for key, vals in exclude_specs:
-            col = obs[key].astype(str).str.strip().to_numpy()
-            per = {v: int((col == v).sum()) for v in vals}
-            missing = sorted(v for v, n in per.items() if n == 0)
-            if missing:
-                die(f"{path}: --exclude-obs-values {key}={missing} matched no cell. "
-                    f"A value that excludes nothing is a typo, not a no-op. STOP.")
-            hit = np.isin(col, vals)
-            keep_mask &= ~hit
-            stats["exclusions"].append(
-                {"key": key, "values": list(vals), "n_cells": int(hit.sum()),
-                 "per_value": per})
-        n_keep = int(keep_mask.sum())
-        if n_keep == 0:
-            die(f"{path}: the exclusion removed every cell.")
+        keep_mask, stats["exclusions"] = exclusion_mask(path, exclude_specs)
         per_region_in_file = np.bincount(M.indices, minlength=n_regions)
         M = M[keep_mask]
         cells = [c for c, k in zip(cells, keep_mask) if k]
@@ -1209,9 +1248,7 @@ def stage_lda(args, guard: Guard, t0: float) -> None:
             ("n_cells", len(cells)), ("n_regions", len(regions)),
             ("n_cells_in_file", st["n_cells_in_file"]),
             ("n_cells_excluded", st["n_cells_excluded"]),
-            ("exclude_obs_values", ";".join(
-                f"{r['key']}={','.join(r['values'])}" for r in st["exclusions"])
-             or "none"),
+            ("exclude_obs_values", exclusion_text(st["exclusions"])),
             ("nnz_binary", st["nnz_binary"]), ("nnz_source", st["nnz_source"]),
             ("source_dtype", st["source_dtype"]),
             ("source_encoding", st["source_encoding"]),
@@ -1281,7 +1318,6 @@ def load_selected_model(models_from: str, k: int):
 def stage_binarize(args, guard: Guard, t0: float) -> None:
     import numpy as np
     import pandas as pd
-    import h5py
 
     k = args.select_model
     if k is None or args.models_from is None:
@@ -1326,11 +1362,12 @@ def stage_binarize(args, guard: Guard, t0: float) -> None:
     model_sha = sha256_file(model_path)
     if args.model_sha256 is not None and model_sha != args.model_sha256:
         die(f"{model_path} sha256 {model_sha} != --model-sha256 {args.model_sha256}")
-    with h5py.File(f_h5, "r") as f:
-        cells = h5ad_axis_names(f, "obs")
-        regions = h5ad_axis_names(f, "var")
+    cells, regions, excluded, exclusions = h5ad_scope_names(
+        f_h5, parse_exclude_specs(args.exclude_obs_values), args.expect_cells,
+        args.expect_cells_in_file)
     if list(model.cell_topic.columns) != cells:
-        die(f"model K={k} cell names != {f_h5} obs_names (exact order required)")
+        die(f"model K={k} cell names != {f_h5} obs_names in scope "
+            f"({len(excluded)} excluded; exact order required)")
     if list(model.topic_region.index) != regions:
         die(f"model K={k} region names != {f_h5} var_names (exact order required)")
     if args.ntop >= len(regions):
@@ -1391,7 +1428,10 @@ def stage_binarize(args, guard: Guard, t0: float) -> None:
            ("smooth_topics", "True (pycisTopic default)"),
            ("excluded_topics", ",".join(f"Topic{t}" for t in excl) or "none"),
            ("n_kept", len(kept)), ("family_folder", str(fam)),
-           ("h5ad_names_checked", str(f_h5)), ("guard_path", str(guard.raw)),
+           ("h5ad_names_checked", str(f_h5)), ("n_cells", len(cells)),
+           ("n_cells_excluded", len(excluded)),
+           ("exclude_obs_values", exclusion_text(exclusions)),
+           ("guard_path", str(guard.raw)),
            ("runtime_s", f"{time.time() - t0:.1f}")]
     outs["binarize_manifest.tsv"].write_text(
         "key\tvalue\n" + "".join(f"{a}\t{b}\n" for a, b in man))

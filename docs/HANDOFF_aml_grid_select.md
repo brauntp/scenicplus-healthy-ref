@@ -4,6 +4,11 @@ Written 2026-12-21 at `38900ef`, the tip of branch `aml` of
 `brauntp/scenicplus-healthy-ref` and what `origin/aml` now holds.
 `main` is untouched at `34def4fb` and must stay there.
 
+> **Update 2026-12-22.** The select stage is now BUILT (`slurm/aml_topics_select.sbatch`)
+> and not yet run. The two blockers below are settled; each section says how.
+> Ted confirmed all ten models on ARC the same day: `04_topics/models/K{N}/Topic{N}.pkl`,
+> 4.85 GB in total, every manifest on the same A3 input.
+
 Read `DECISIONS_aml_scenicplus.md` and `SPEC_aml_scenicplus.md` in the session
 folder first; they are still current. `docs/HANDOFF_aml_topics.md` is the
 PREVIOUS handoff and is now superseded on every point below — the two A6 output
@@ -20,7 +25,8 @@ built.
 | topic timing/heap pilot | DONE — array job 11800724, four tasks, all COMPLETED |
 | `TOPIC_MALLET_MEMORY`, `TOPIC_GRID_SIGNED_OFF` | decided from the pilot, in `config/aml.env` |
 | topic K-grid array | **COMPLETE** -- job 11802798, ten tasks, all COMPLETED |
-| select, binarize, scenicplus | still healthy-shaped, NOT started |
+| select | built 2026-12-22 (`aml_topics_select.sbatch`), NOT run |
+| binarize, scenicplus | sbatch files still healthy-shaped, NOT started; `run_cistopic.py --stage binarize` already takes the A3 exclusion |
 
 MEASURED, job 11802798, ten tasks all COMPLETED, no timeouts. Elapsed by K:
 
@@ -128,9 +134,24 @@ consistent fix is to give `topic_qc.py` the same `--exclude-obs-values` and
 apply it to the covariates and labels before aligning -- one decision, one
 spelling. The alternative is pre-subset files, which creates derived files with
 their own provenance. Do not weaken `align_exact`; that check exists for a
-reason. **OPEN: Ted had not settled this at the time of writing.**
+reason.
 
-## Blocked: six config values `aml_topics_select` needs
+**SETTLED (Ted, 2026-12-22): the flag, everywhere names are compared.** The
+paragraph above understated it. `align_exact` was not the first thing to stop:
+`topic_selection.py`, `topic_qc.py` and `--stage binarize` each compared the
+model's cells with the FULL `atac.h5ad` before that. All three now take
+`--exclude-obs-values` with both cell gates, through one function
+(`run_cistopic.exclusion_mask`) that the LDA loader also uses. `align_exact` is
+unchanged: only the A3 cells are removed, by name, and one other extra or missing
+cell still stops the job.
+
+## SETTLED: the six config values `aml_topics_select` needed
+
+**Ted, 2026-12-22: none of them needs a new file.** The pinned A1 `atac.h5ad`
+carries every column in obs (ARC job 11745472, `checks.tsv`, gate S2), so
+`STAGE27_H5AD` repeats its path and pin, and the four labels keys are replaced by
+`ATAC_LABELS_OBS_COL=granja_predicted_celltype`. What follows is the original
+text, kept for the record.
 
 All six name files on ARC that could not be seen from the authoring session.
 Two are already present-but-empty in `config/aml.env`; four are absent.
@@ -143,6 +164,13 @@ Two are already present-but-empty in `config/aml.env`; four are absent.
 - `ATAC_LABELS_TSV` + `ATAC_LABELS_SHA256`, `ATAC_LABELS_ID_COL`,
   `ATAC_GROUP_KEY` -- the ATAC labels table for the F1/F3 groupings. Healthy's
   came from its glue-integration `04_` folder.
+
+CORRECTION 2026-12-22: the paragraph below was wrong in two ways, both fixed.
+(1) `main()` never loaded the patient column, so `--patient-col` always stopped
+the job; no test covered it. (2) After A3 there is one specimen per patient, so
+the F1 specimen flag IS patient dominance and did reach `any_flag`. For AML, F1
+is now reported but not a flag (`TOPIC_QC_F1_REPORT_ONLY=1`). F3 stays a flag; a
+single-patient topic can still trip it, because some patients sit in one emulsion.
 
 Good news: the A7 patient-dominance reporting is ALREADY implemented in
 `01_cistopic/topic_qc.py` (`--patient-col`, `--patient-share`, giving
@@ -165,7 +193,8 @@ further pilot configuration, clear that key first.
 
 ## Suites, and the failures that are NOT yours
 
-    tests/test_aml.sh <newdir> <env prefix>          69/0
+    tests/test_aml.sh <newdir> <env prefix>          72/0
+    tests/test_aml_select.sh <newdir> <PYTHON BINARY>  32/0  <- array + select, end to end
     tests/test_aml_sbatch.sh <newdir> <env prefix>   38/0
     tests/test_core.sh <newdir> <pairing env> <main env>
     tests/test_topics.sh <newdir> <PYTHON BINARY>    <- a binary, not a prefix
