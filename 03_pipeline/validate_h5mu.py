@@ -123,6 +123,166 @@ def _nonfinite_count(X) -> int:
     return int((~np.isfinite(data)).sum())
 
 
+# --------------------------------------------------------------------------- #
+# Lazy HDF5 reader.
+#
+# The in-memory `mudata.read()` this file used until 2026-12-22 loaded the WHOLE
+# paired object to answer questions that are almost all metadata. On the AML
+# build that object is 83 GB: the dry run was OOM-killed at 96 GB (jobs 11812750,
+# 11812751), and run_pipeline.sh runs this validator before EVERY stage, so the
+# cost recurred at ctx, main, aucell and export.
+#
+# Nothing about what is checked changes here. Shapes, names and obs come from the
+# HDF5 metadata; the only check that needs the matrices -- finiteness -- streams
+# over the stored values in chunks. tests/test_validate_h5mu.sh runs the previous
+# implementation and this one over the same fixtures and requires that every
+# verdict match.
+# --------------------------------------------------------------------------- #
+
+X_CHUNK_ELEMS = 8_000_000     # ~64 MB per block at float64
+
+
+def _decode(arr):
+    """HDF5 string arrays come back as bytes or object; the checks want str."""
+    import numpy as np
+
+    out = np.asarray(arr)
+    if out.dtype.kind in "SO":
+        return [x.decode() if isinstance(x, bytes) else str(x) for x in out.tolist()]
+    return [str(x) for x in out.tolist()]
+
+
+def _index_of(group):
+    """The index dataset of an anndata obs/var group, named by its _index attr."""
+    key = group.attrs.get("_index", "_index")
+    if isinstance(key, bytes):
+        key = key.decode()
+    if key not in group:
+        raise KeyError(f"{group.name} has no index dataset {key!r}")
+    return _decode(group[key][...])
+
+
+def _frame_of(group):
+    """obs as a DataFrame: plain datasets and anndata categoricals. Small (n_obs
+    rows), so this one IS read whole -- it is the matrices that are not."""
+    import h5py
+    import numpy as np
+    import pandas as pd
+
+    key = group.attrs.get("_index", "_index")
+    if isinstance(key, bytes):
+        key = key.decode()
+    cols = {}
+    for name, node in group.items():
+        if name == key:
+            continue
+        if isinstance(node, h5py.Group):
+            if "categories" in node and "codes" in node:
+                cats = _decode(node["categories"][...])
+                codes = np.asarray(node["codes"][...])
+                cols[name] = pd.Categorical.from_codes(codes, cats)
+            continue              # nested frames are not read by the pipeline
+        values = node[...]
+        if values.dtype.kind in "SO":
+            cols[name] = _decode(values)
+        else:
+            cols[name] = values
+    return pd.DataFrame(cols, index=pd.Index(_index_of(group)))
+
+
+class _LazyMod:
+    """One modality, read from HDF5 on demand."""
+
+    def __init__(self, group):
+        self._g = group
+        self._obs_names = None
+        self._var_names = None
+        self._obs = None
+
+    @property
+    def obs_names(self):
+        import pandas as pd
+        if self._obs_names is None:
+            self._obs_names = pd.Index(_index_of(self._g["obs"]))
+        return self._obs_names
+
+    @property
+    def var_names(self):
+        import pandas as pd
+        if self._var_names is None:
+            self._var_names = pd.Index(_index_of(self._g["var"]))
+        return self._var_names
+
+    @property
+    def obs(self):
+        if self._obs is None:
+            self._obs = _frame_of(self._g["obs"])
+        return self._obs
+
+    @property
+    def n_obs(self):
+        return len(self.obs_names)
+
+    @property
+    def n_vars(self):
+        return len(self.var_names)
+
+    def nonfinite_count(self, chunk_elems=X_CHUNK_ELEMS):
+        """Non-finite entries in X, read in blocks. Never materialises X."""
+        import h5py
+        import numpy as np
+
+        if "X" not in self._g:
+            return 0
+        node = self._g["X"]
+        if isinstance(node, h5py.Group):              # csr_matrix / csc_matrix
+            if "data" not in node:
+                return 0
+            data = node["data"]
+            if data.dtype.kind not in "fc":
+                return 0              # integer/bool cannot hold NaN or inf
+            total = int(data.shape[0])
+            bad = 0
+            for start in range(0, total, chunk_elems):
+                block = data[start : start + chunk_elems]
+                bad += int((~np.isfinite(block)).sum())
+            return bad
+        if node.dtype.kind not in "fc":
+            return 0
+        n_rows = int(node.shape[0])
+        per_row = max(1, int(node.shape[1])) if node.ndim > 1 else 1
+        rows = max(1, chunk_elems // per_row)
+        bad = 0
+        for start in range(0, n_rows, rows):
+            block = node[start : start + rows]
+            bad += int((~np.isfinite(block)).sum())
+        return bad
+
+
+class _LazyMuData:
+    def __init__(self, path):
+        import h5py
+
+        self._f = h5py.File(path, "r")
+        if "mod" not in self._f:
+            raise KeyError("no 'mod' group: this is not an .h5mu written by mudata")
+        order = self._f["mod"].attrs.get("mod-order")
+        names = _decode(order) if order is not None else list(self._f["mod"].keys())
+        names = [n for n in names if n in self._f["mod"]]
+        self.mod = {n: _LazyMod(self._f["mod"][n]) for n in names}
+
+    def __getitem__(self, key):
+        return self.mod[key]
+
+    @property
+    def n_obs(self):
+        return len(_index_of(self._f["obs"])) if "obs" in self._f else 0
+
+    @property
+    def n_vars(self):
+        return len(_index_of(self._f["var"])) if "var" in self._f else 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="Validate the hand-built paired MuData for SCENIC+ v1.0a2.",
@@ -134,6 +294,17 @@ def main(argv=None) -> int:
         default=5,
         metavar="N",
         help="How many offending names to print per failure (default: 5).",
+    )
+    p.add_argument(
+        "--x-chunk-elems",
+        type=int,
+        default=X_CHUNK_ELEMS,
+        metavar="N",
+        help=(
+            "Values of X read at a time by the finiteness check "
+            f"(default: {X_CHUNK_ELEMS}, about 64 MB at float64). Lower it only to "
+            "exercise the chunking; the count does not depend on it."
+        ),
     )
     args = p.parse_args(argv)
 
@@ -152,18 +323,21 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        import mudata
-        import numpy as np  # noqa: F401  (used by helpers)
+        import h5py
+        import numpy as np
         import pandas as pd
     except ImportError as e:
         print(f"\n{_c('31', 'FATAL')}  missing dependency: {e}")
         print("        Activate the scenicplus conda env (03_pipeline/environment.yml).")
         return 2
+    # Touch both so this import block stays an honest dependency check: the lazy
+    # reader above uses them, but it imports them in its own scope.
+    _deps = (h5py.__version__, np.__version__)
+    del _deps
 
     try:
-        # Older mudata (0.2.3, our pin) exposes read(); it warns on some files
-        # but returns a MuData regardless.
-        mdata = mudata.read(args.h5mu)
+        # Metadata only; the matrices are streamed later. See the lazy reader above.
+        mdata = _LazyMuData(args.h5mu)
     except Exception as e:  # noqa: BLE001 -- any read failure is fatal and we want the message
         print(f"\n{_c('31', 'FATAL')}  could not read as MuData: {type(e).__name__}: {e}")
         return 2
@@ -386,8 +560,8 @@ def main(argv=None) -> int:
 
     # ---------------------------------------------------------------- finiteness
     print("\n[6] matrix values finite")
-    n_bad_rna = _nonfinite_count(rna.X)
-    n_bad_acc = _nonfinite_count(acc.X)
+    n_bad_rna = rna.nonfinite_count(args.x_chunk_elems)
+    n_bad_acc = acc.nonfinite_count(args.x_chunk_elems)
     r.check(
         n_bad_rna == 0,
         f"{RNA_MOD}.X has no NaN/inf",
