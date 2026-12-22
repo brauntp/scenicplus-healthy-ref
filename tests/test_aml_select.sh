@@ -107,5 +107,50 @@ grep -q '"binarize_topics"' "$STUB_CALL_LOG" && bad "select called binarize_topi
 echo "== python-level refusals, label sources, Gini =="
 "$PY" "$FX" cli --root "$RUN" --code "$CODE" > "$RUN/cli.log" 2>&1 && ok "cli: $(tail -1 "$RUN/cli.log")" || { bad cli; grep -v ^PASS "$RUN/cli.log" | tail -20; }
 
+echo "== the overlap check (report only) =="
+OV="$CODE/slurm/aml_topics_overlap.sbatch"
+ovrefuse() {   # ovrefuse NAME PATTERN [KEY=VALUE ...]
+    local name="$1" pat="$2"; shift 2
+    local cfg="$CODE/config/aml.fx.$name.env" rc
+    cp "$CODE/config/aml.fixture.env" "$cfg"; printf '%s\n' "$@" >> "$cfg"; commit
+    ( cd "$RD" && B2_ENV="$cfg" bash "$OV" ) > "$RUN/out_$name.txt" 2>&1; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt" && [[ ! -e "$RD/04_topics/overlap" ]]; then ok "$name"
+    else bad "$name (exit $rc)"; tail -4 "$RUN/out_$name.txt"; fi
+}
+ovrefuse overlap_one_K "two or more values" TOPIC_OVERLAP_KS=8
+ovrefuse overlap_K_outside_grid "not in TOPIC_GRID" 'TOPIC_OVERLAP_KS="8 200"'
+mv "$SEL/SELECTION_CHECKPOINT.txt" "$RUN/cp.saved"
+ovrefuse overlap_needs_selection "gate marker missing"
+mv "$RUN/cp.saved" "$SEL/SELECTION_CHECKPOINT.txt"
+ovrefuse overlap_wrong_exclusion "manifest exclude_obs_values=" 'EXCLUDE_SPECIMENS="S3b"'
+ovrefuse overlap_model_other_input "manifest n_regions=" EXPECT_ATAC_PEAKS=299
+# A failure INSIDE the python leaves the output directory behind, by design: it is
+# the job's own record of how far it got. ntop at or above the region count is the
+# cheapest such failure, and the one TRAP 8 is about.
+ovfail() {   # ovfail NAME PATTERN KEY=VALUE -- fails midway; directory survives
+    local name="$1" pat="$2"; shift 2
+    local cfg="$CODE/config/aml.fx.$name.env" rc
+    cp "$CODE/config/aml.fixture.env" "$cfg"; printf '%s\n' "$@" >> "$cfg"; commit
+    ( cd "$RD" && B2_ENV="$cfg" bash "$OV" ) > "$RUN/out_$name.txt" 2>&1; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt" && [[ -d "$RD/04_topics/overlap" ]]; then ok "$name"
+    else bad "$name (exit $rc)"; tail -4 "$RUN/out_$name.txt"; fi
+    [[ -e "$RD/04_topics/overlap" ]] && mv "$RD/04_topics/overlap" "$RUN/partial_$name"
+}
+ovfail overlap_ntop_above_regions "TRAP 8" TOPIC_NTOP=5000
+# the models are read-only here, so the sha256 in each manifest is the only thing
+# standing between a changed pickle and a plausible wrong answer
+P8="$RD/04_topics/models/K8/Topic8.pkl"; cp "$P8" "$RUN/K8_overlap.saved"; printf 'x' >> "$P8"
+( cd "$RD" && bash "$OV" ) > "$RUN/out_ovsha.txt" 2>&1
+if [[ $? -ne 0 ]] && grep -q "!= lda_manifest" "$RUN/out_ovsha.txt"; then ok overlap_altered_model_stops_job
+else bad overlap_altered_model_stops_job; tail -4 "$RUN/out_ovsha.txt"; fi
+cp "$RUN/K8_overlap.saved" "$P8"
+[[ -e "$RD/04_topics/overlap" ]] && mv "$RD/04_topics/overlap" "$RUN/partial_ovsha"
+# and it must never be mistaken for the binarise stage
+mkdir -p "$RD/01_atac/region_sets/Topics_ntop_5000"
+ovrefuse overlap_after_binarise "already binarised"
+rmdir "$RD/01_atac/region_sets/Topics_ntop_5000" "$RD/01_atac/region_sets" "$RD/01_atac"
+( cd "$RD" && bash "$OV" ) > "$RUN/out_overlap.txt" 2>&1 && ok "overlap exit 0" || { bad "overlap exit 0"; tail -15 "$RUN/out_overlap.txt"; }
+"$PY" "$FX" check-overlap --root "$RUN" > "$RUN/overlap.log" 2>&1 && ok "overlap outputs: $(tail -1 "$RUN/overlap.log")" || { bad "overlap outputs"; grep -v ^PASS "$RUN/overlap.log" | tail -20; }
+
 echo "== result: $N_PASS passed, $N_FAIL failed"
 [[ "$N_FAIL" == 0 ]]

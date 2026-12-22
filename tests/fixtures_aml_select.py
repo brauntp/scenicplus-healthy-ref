@@ -11,6 +11,7 @@ Driven by tests/test_aml_select.sh, always inside a FRESH run directory.
                              the job needs but aml.env lacks therefore fails here.
   plant  --root R            overwrite two topics of the K=6 model with known answers
   check  --root R            the select job's outputs, recomputed from the h5ad
+  check-overlap --root R     the overlap job's outputs, recomputed from the models
   cli    --root R --code C   topic_qc / topic_selection / binarize refusals, Gini
 
 Cohort: five patients. P3 has three specimens; S3b and S3c are the A3 exclusion.
@@ -105,6 +106,7 @@ def make(root: Path, code: Path) -> None:
         "EXPECT_ATAC_CELLS": N_FILE, "EXPECT_ATAC_CELLS_IN_SCOPE": N_SCOPE,
         "EXPECT_ATAC_PEAKS": ft.N_REGIONS,
         "TOPIC_GRID": '"4 6 8"', "TOPIC_GRID_SIGNED_OFF": '"4 6 8"',
+        "TOPIC_NTOP": ft.NTOP, "TOPIC_OVERLAP_KS": '"4 6 8"',
         "TOPIC_PILOT_MATRIX": '"6:20:2"', "TOPIC_SCRATCH_MIN_GB": 0,
     }
     out, seen = [], set()
@@ -137,17 +139,101 @@ def _model(root, k):
 
 def plant(root: Path) -> None:
     """Topic1 = carried by P2 alone but split over both emulsions (F1, not F3);
-    Topic2 = log10 nFrags (F2). Re-records the model's sha256 in its manifest."""
+    Topic2 = log10 nFrags (F2). In K=8, Topic3's regions = Topic1's (a duplicate).
+    Re-records each model's sha256 in its manifest."""
     import numpy as np
     m, p = _model(root, 6)
     o = _obs(root).loc[list(m.cell_topic.columns)]
     m.cell_topic.iloc[0] = np.where(o["patient_id"].astype(str) == "P2", 1.0, 0.0005)
     m.cell_topic.iloc[1] = np.log10(o["nFrags"].to_numpy(float))
+    _resave(m, p, 6)
+    m, p = _model(root, 8)
+    m.topic_region["Topic3"] = m.topic_region["Topic1"].to_numpy()
+    _resave(m, p, 8)
+
+
+def _resave(m, p, k):
     with p.open("wb") as fh:
         pickle.dump(m, fh)
     man = p.parent / "lda_manifest.tsv"
-    man.write_text(re.sub(r"(?m)^model_K6_sha256\t.*$", f"model_K6_sha256\t{ft.sha256(p)}",
+    man.write_text(re.sub(rf"(?m)^model_K{k}_sha256\t.*$", f"model_K{k}_sha256\t{ft.sha256(p)}",
                           man.read_text()))
+
+
+def top_sets(m, n):
+    """Independent of pycisTopic and the stub: smooth, then the n largest."""
+    import numpy as np
+    b = m.topic_region.to_numpy(float)
+    s = b * (np.log(b + 1e-100) - np.log(b + 1e-100).mean(axis=1, keepdims=True))
+    r = np.array(m.topic_region.index)
+    return {t: set(r[np.argsort(-s[:, i])[:n]]) for i, t in enumerate(m.topic_region.columns)}
+
+
+def check_overlap(root: Path) -> None:
+    import numpy as np
+    import pandas as pd
+    C = ft.Checks()
+    root = root.resolve()
+    rep = root / "run" / "04_topics" / "overlap" / "report"
+    S = {k: top_sets(_model(root, k)[0], ft.NTOP) for k in GRID}
+
+    def ov(a, b):
+        return len(a & b) / min(len(a), len(b))
+    near = pd.read_csv(rep / "nearest_within_K.tsv", sep="\t")
+    summ = pd.read_csv(rep / "summary_within_K.tsv", sep="\t")
+    cross = pd.read_csv(rep / "best_match_across_K.tsv", sep="\t")
+    csum = pd.read_csv(rep / "summary_across_K.tsv", sep="\t")
+    for k in GRID:
+        O = pd.read_csv(rep / f"overlap_within_K{k}.tsv", sep="\t", index_col=0)
+        want = pd.DataFrame({b: {a: ov(S[k][a], S[k][b]) for a in S[k]} for b in S[k]})
+        C.ok(np.allclose(O, want.loc[O.index, O.columns], atol=1e-4), f"K{k}: pairwise overlap recomputed")
+        n = near[near.K == k].set_index("topic")
+        w = want.where(~np.eye(k, dtype=bool)).max(axis=1)
+        C.ok(np.allclose(n["overlap"], w.loc[n.index], atol=1e-4) and (n["nearest_topic"] != n.index).all(),
+             f"K{k}: nearest OTHER topic")
+        q = pd.read_csv(root / "run/04_topics/selection/topic_qc" / f"K{k}" / "topic_qc_flags.tsv", sep="\t").set_index("topic")
+        C.ok((n["top_patient"] == q.loc[n.index, "AML_top_patient"]).all() and
+             (n["nearest_top_patient"].to_numpy() == q.loc[n["nearest_topic"], "AML_top_patient"].to_numpy()).all(),
+             f"K{k}: top patients beside both topics")
+        for lv in (0.25, 0.5, 0.75):
+            r = summ[(summ.K == k) & (summ.level == lv)].iloc[0]
+            left, groups = set(S[k]), 0
+            while left:                                 # flood fill, not scipy
+                todo, groups = [left.pop()], groups + 1
+                while todo:
+                    a = todo.pop()
+                    hit = {b for b in left if ov(S[k][a], S[k][b]) >= lv}
+                    left -= hit
+                    todo += hit
+            C.ok(r.topics_with_partner == (w >= lv).sum() and r.groups == groups and
+                 r.distinct_regions == len(set().union(*S[k].values())), f"K{k} level {lv}: counts, groups, regions")
+        for b in GRID:
+            if b == k:
+                continue
+            x = cross[(cross.K == k) & (cross.other_K == b)].set_index("topic")["overlap"]
+            best = {t: max(ov(S[k][t], u) for u in S[b].values()) for t in S[k]}
+            c = csum[(csum.K == k) & (csum.other_K == b) & (csum.level == 0.5)].iloc[0]
+            C.ok(np.allclose(x, [best[t] for t in x.index], atol=1e-4) and
+                 c.topics_without_match == sum(v < 0.5 for v in best.values()), f"K{k} vs K{b}: best matches")
+    d = near[near.K == 8].set_index("topic")
+    C.ok(d.loc["Topic1", "nearest_topic"] == "Topic3" and d.loc["Topic3", "nearest_topic"] == "Topic1" and
+         d.loc["Topic1", "overlap"] == 1 and summ[(summ.K == 8) & (summ.level == 0.75)].groups.iloc[0] == 7,
+         "planted duplicate in K8: found, and joined into one group")
+    fam = root / "cli" / "rs0" / "T"
+    B = {p.stem: set(p.read_text().split("\n")) - {""} for p in fam.glob("*.bed")}
+    O = pd.read_csv(rep / "overlap_within_K6.tsv", sep="\t", index_col=0)
+    C.ok(len(B) == 6 and all(abs(O.loc[a, b] - ov(B[a], B[b])) < 1e-4 for a in B for b in B),
+         "K6: same overlaps as the BEDs --stage binarize writes")
+    txt = (rep / "overlap_report.txt").read_text()
+    C.ok(txt.startswith("TOPIC OVERLAP REPORTED\n") and "REPORT ONLY" in txt, "report: marker and scope")
+    names = {p.name for p in rep.iterdir()}
+    C.ok(names == {"overlap_report.txt", "nearest_within_K.tsv", "summary_within_K.tsv",
+                   "best_match_across_K.tsv", "summary_across_K.tsv",
+                   *(f"overlap_within_K{k}.tsv" for k in GRID)} and "chr1:" not in
+         "".join(p.read_text() for p in rep.iterdir()), "no BED, no region list anywhere in the output")
+    C.ok(not list((root / "run").rglob("*.bed")) and not (root / "run" / "01_atac").exists(),
+         "run directory still has no region set")
+    C.done()
 
 
 def pairwise_gini(x):
@@ -314,6 +400,27 @@ def cli(root: Path, code: Path) -> None:
         C.ok((rc != 0) == bool(want) and (not want or "in scope (0 excluded" in txt), f"binarize: {name}", txt[-300:])
     C.ok("exclude_obs_values\tspecimen=S3b,S3c\n" in (d / "bin0" / "binarize_manifest.tsv").read_text(),
          "binarize: manifest records the exclusion")
+    # -- overlap arithmetic on sets of unequal size (tied weights can cause it) --
+    sys.path[:0] = [str(code / "01_cistopic"), str(root / "stubs")]
+    import topic_overlap as to
+    qdir = root / "run" / "04_topics" / "selection" / "topic_qc"
+    want = to.top_patient(qdir, 6, [f"Topic{i}" for i in range(1, 7)])
+    shuf = d / "flags_shuffled" / "K6"
+    shuf.mkdir(parents=True)
+    t = pd.read_csv(qdir / "K6" / "topic_qc_flags.tsv", sep="\t")
+    t.iloc[::-1].to_csv(shuf.parent / "K6" / "topic_qc_flags.tsv", sep="\t", index=False)
+    got = to.top_patient(shuf.parent, 6, [f"Topic{i}" for i in range(1, 7)])
+    C.ok(list(got) == list(want) and len(set(want)) > 1,
+         "top_patient: joined by topic NAME, not row order")
+    C.ok(ft._expect_exit(to.top_patient, qdir, 6, ["Topic1", "TopicNope"]) == 1,
+         "top_patient: a topic with no row stops the job")
+    C.ok(ft._expect_exit(to.top_patient, d / "flags_shuffled", 4, ["Topic1"]) == 1,
+         "top_patient: a K with no flags table stops the job")
+    A = np.zeros((10, 2), bool)
+    A[:4, 0] = A[2:10, 1] = True                    # 4 and 8 regions, 2 shared
+    C.ok(np.allclose(to.overlap(A, A), [[1, 0.5], [0.5, 1]]), "overlap: shared / SMALLER set")
+    C.ok(to.n_groups(to.overlap(A, A), 0.5) == 1 and to.n_groups(to.overlap(A, A), 0.51) == 2,
+         "overlap: groups join at the level, inclusive")
     # -- the Gini replacement ------------------------------------------------
     sys.path[:0] = [str(code / "01_cistopic"), str(root / "stubs")]
     import pycisTopic.topic_qc as ptq
@@ -336,9 +443,10 @@ def cli(root: Path, code: Path) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["make", "plant", "check", "cli"])
+    ap.add_argument("cmd", choices=["make", "plant", "check", "cli", "check-overlap"])
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--code", type=Path)
     a_ = ap.parse_args()
     {"make": lambda: make(a_.root, a_.code), "plant": lambda: plant(a_.root),
-     "check": lambda: check(a_.root), "cli": lambda: cli(a_.root, a_.code)}[a_.cmd]()
+     "check": lambda: check(a_.root), "check-overlap": lambda: check_overlap(a_.root),
+     "cli": lambda: cli(a_.root, a_.code)}[a_.cmd]()
