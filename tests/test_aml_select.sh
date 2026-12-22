@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-# tests/test_aml_select.sh -- the AML select stage, end to end, on synthetic data
+# tests/test_aml_select.sh -- the AML topics stages, end to end, on synthetic data
 # =============================================================================
 #   tests/test_aml_select.sh <new run dir> <PYTHON BINARY>
 #
-# Runs the REAL aml_topics_array.sbatch and then the REAL aml_topics_select.sbatch
+# Runs the REAL aml_topics_array.sbatch, then select, then overlap, then binarise
 # (bash, no SLURM; pycisTopic and MALLET stubbed as in tests/test_topics.sh) under
 # the REAL config/aml.env with only paths, pins, counts and grid replaced. Then:
 # outputs recomputed independently, every refusal, and the python-level refusals.
@@ -151,6 +151,40 @@ ovrefuse overlap_after_binarise "already binarised"
 rmdir "$RD/01_atac/region_sets/Topics_ntop_5000" "$RD/01_atac/region_sets" "$RD/01_atac"
 ( cd "$RD" && bash "$OV" ) > "$RUN/out_overlap.txt" 2>&1 && ok "overlap exit 0" || { bad "overlap exit 0"; tail -15 "$RUN/out_overlap.txt"; }
 "$PY" "$FX" check-overlap --root "$RUN" > "$RUN/overlap.log" 2>&1 && ok "overlap outputs: $(tail -1 "$RUN/overlap.log")" || { bad "overlap outputs"; grep -v ^PASS "$RUN/overlap.log" | tail -20; }
+
+echo "== the binarise stage (the only step that writes a region set) =="
+BZ="$CODE/slurm/aml_topics_binarize.sbatch"
+FAM="$RD/01_atac/region_sets/Topics_ntop_5000"
+bzrefuse() {   # bzrefuse NAME PATTERN SUBMIT_VARS... -- refuses, writes nothing
+    local name="$1" pat="$2"; shift 2
+    ( cd "$RD" && env "$@" bash "$BZ" ) > "$RUN/out_$name.txt" 2>&1; local rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt" && [[ ! -e "$FAM" ]] && [[ ! -e "$RD/04_topics/binarize" ]]; then ok "$name"
+    else bad "$name (exit $rc)"; tail -4 "$RUN/out_$name.txt"; fi
+}
+bzrefuse binarize_no_K "TOPIC_K not set" TOPIC_EXCLUDE=2:5
+bzrefuse binarize_no_exclude "TOPIC_EXCLUDE not set" TOPIC_K=6
+bzrefuse binarize_K_not_signed_off "take the new K back to Ted" TOPIC_K=4 TOPIC_EXCLUDE=2:5
+bzrefuse binarize_exclusion_not_signed_off "take the new exclusion list back to Ted" TOPIC_K=6 TOPIC_EXCLUDE=none
+# the range check sits BEHIND the sign-off gate, so reaching it needs a config
+# that signs off the out-of-range list in the first place
+sed 's/^TOPIC_EXCLUDE_SIGNED_OFF=.*/TOPIC_EXCLUDE_SIGNED_OFF=2:9/' "$B2_ENV" > "$CODE/config/aml.fx.bzrange.env"; commit
+( cd "$RD" && env TOPIC_K=6 TOPIC_EXCLUDE=2:9 B2_ENV="$CODE/config/aml.fx.bzrange.env" bash "$BZ" ) > "$RUN/out_bzrange.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "is not a topic number in 1..6" "$RUN/out_bzrange.txt" && [[ ! -e "$FAM" ]] && ok binarize_topic_out_of_range || bad binarize_topic_out_of_range
+mv "$RD/04_topics/overlap/report/overlap_report.txt" "$RUN/ovrep.saved"
+bzrefuse binarize_needs_overlap_check "gate marker missing" TOPIC_K=6 TOPIC_EXCLUDE=2:5
+mv "$RUN/ovrep.saved" "$RD/04_topics/overlap/report/overlap_report.txt"
+sed 's/^EXPECT_ATAC_PEAKS=.*/EXPECT_ATAC_PEAKS=299/' "$B2_ENV" > "$CODE/config/aml.fx.bzpeaks.env"; commit
+( cd "$RD" && env TOPIC_K=6 TOPIC_EXCLUDE=2:5 B2_ENV="$CODE/config/aml.fx.bzpeaks.env" bash "$BZ" ) > "$RUN/out_bzpeaks.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "manifest n_regions=" "$RUN/out_bzpeaks.txt" && [[ ! -e "$FAM" ]] && ok binarize_model_other_input || bad binarize_model_other_input
+sed 's/^TOPIC_PATIENT_AUTO_EXCLUDE=.*/TOPIC_PATIENT_AUTO_EXCLUDE=1/' "$B2_ENV" > "$CODE/config/aml.fx.bzauto.env"; commit
+( cd "$RD" && env TOPIC_K=6 TOPIC_EXCLUDE=2:5 B2_ENV="$CODE/config/aml.fx.bzauto.env" bash "$BZ" ) > "$RUN/out_bzauto.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "A7 requires 0" "$RUN/out_bzauto.txt" && [[ ! -e "$FAM" ]] && ok binarize_patient_auto_exclude_on || bad binarize_patient_auto_exclude_on
+
+( cd "$RD" && env TOPIC_K=6 TOPIC_EXCLUDE=2:5 bash "$BZ" ) > "$RUN/out_binarize.txt" 2>&1 \
+    && ok "binarize exit 0" || { bad "binarize exit 0"; tail -15 "$RUN/out_binarize.txt"; }
+"$PY" "$FX" check-binarize --root "$RUN" > "$RUN/binarize.log" 2>&1 && ok "binarize outputs: $(tail -1 "$RUN/binarize.log")" || { bad "binarize outputs"; grep -v ^PASS "$RUN/binarize.log" | tail -20; }
+( cd "$RD" && env TOPIC_K=6 TOPIC_EXCLUDE=2:5 bash "$BZ" ) > "$RUN/out_binarize2.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "refusing" "$RUN/out_binarize2.txt" && ok "binarize refuses to overwrite the family folder" || bad "binarize rerun refusal"
 
 echo "== result: $N_PASS passed, $N_FAIL failed"
 [[ "$N_FAIL" == 0 ]]

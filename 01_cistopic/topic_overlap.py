@@ -99,25 +99,36 @@ def overlap(A, B):
         return np.where(small > 0, inter / small, 0.0)
 
 
-def n_groups(M, level: float) -> int:
-    """Topics joined when their overlap reaches `level` (inclusive): how many
-    groups the square matrix M falls into. Flood fill; no scipy dependency."""
+def group_sizes(M, level: float):
+    """Topics joined when their overlap reaches `level` (inclusive): the size of
+    each group, largest first. Flood fill; no scipy dependency.
+
+    Joining is SINGLE LINKAGE, so one chain of merely-similar topics can swallow
+    most of a model at a low level. That is why the size of the largest group is
+    reported beside the count: without it the count reads as a number of programs
+    when it can be a number of chains."""
     import numpy as np
     A = np.asarray(M) >= level
     n = A.shape[0]
-    seen, groups = np.zeros(n, dtype=bool), 0
+    seen, out = np.zeros(n, dtype=bool), []
     for s in range(n):
         if seen[s]:
             continue
-        groups += 1
-        todo = [s]
+        todo, size = [s], 0
         seen[s] = True
         while todo:
             i = todo.pop()
+            size += 1
             for j in np.flatnonzero(A[i] & ~seen):
                 seen[j] = True
                 todo.append(int(j))
-    return groups
+        out.append(size)
+    return sorted(out, reverse=True)
+
+
+def n_groups(M, level: float) -> int:
+    """How many groups the square matrix M falls into at `level`."""
+    return len(group_sizes(M, level))
 
 
 def nearest_other(M, names):
@@ -260,9 +271,11 @@ def main() -> None:
         within.append(near)
         distinct = int(np.asarray(sets[k]).any(axis=1).sum())
         for lv in levels:
+            sizes = group_sizes(M, lv)
             wsum.append({"K": k, "level": lv,
                          "topics_with_partner": int((near["overlap"] >= lv).sum()),
-                         "groups": n_groups(M, lv), "distinct_regions": distinct})
+                         "groups": len(sizes), "largest_group": sizes[0],
+                         "distinct_regions": distinct})
         for other in ks:
             if other == k:
                 continue
@@ -305,13 +318,18 @@ def main() -> None:
              "level (candidates for programs only one K finds):",
              asum_tbl.to_string(index=False),
              "",
-             "How to read this. Groups well below K means the model holds fewer "
-             "distinct programs than topics. A larger K worth taking shows groups "
-             "rising with K and topics_without_match above zero against the smaller "
-             "models; a larger K that only splits shows groups flat and few topics "
-             "without a match. The top patient travels beside every pair, because two "
-             "topics of one patient repeating each other and two patients' topics "
-             "agreeing are different findings.",
+             "How to read this. GROUPS counts what is left when topics at or above "
+             "the level are joined, and LARGEST_GROUP says whether that count means "
+             "what it looks like: joining is SINGLE LINKAGE, so at a low level one "
+             "chain of merely-similar topics can swallow most of the model, and the "
+             "count then describes chaining rather than programs. Read groups only "
+             "where largest_group is small. A larger K worth taking shows the "
+             "nearest-topic overlap NOT rising with K, groups tracking K, and "
+             "topics_without_match above zero against the smaller models; a larger K "
+             "that only splits shows the nearest-topic overlap climbing and few "
+             "topics without a match. The top patient travels beside every pair, "
+             "because two topics of one patient repeating each other and two "
+             "patients' topics agreeing are different findings.",
              "",
              "files: nearest_within_K.tsv, summary_within_K.tsv, "
              "best_match_across_K.tsv, summary_across_K.tsv, overlap_within_K<N>.tsv"]

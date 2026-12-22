@@ -12,6 +12,7 @@ Driven by tests/test_aml_select.sh, always inside a FRESH run directory.
   plant  --root R            overwrite two topics of the K=6 model with known answers
   check  --root R            the select job's outputs, recomputed from the h5ad
   check-overlap --root R     the overlap job's outputs, recomputed from the models
+  check-binarize --root R    the binarise stage's BEDs, recomputed from the model
   cli    --root R --code C   topic_qc / topic_selection / binarize refusals, Gini
 
 Cohort: five patients. P3 has three specimens; S3b and S3c are the A3 exclusion.
@@ -107,6 +108,7 @@ def make(root: Path, code: Path) -> None:
         "EXPECT_ATAC_PEAKS": ft.N_REGIONS,
         "TOPIC_GRID": '"4 6 8"', "TOPIC_GRID_SIGNED_OFF": '"4 6 8"',
         "TOPIC_NTOP": ft.NTOP, "TOPIC_OVERLAP_KS": '"4 6 8"',
+        "TOPIC_K_SIGNED_OFF": 6, "TOPIC_EXCLUDE_SIGNED_OFF": "2:5",
         "TOPIC_PILOT_MATRIX": '"6:20:2"', "TOPIC_SCRATCH_MIN_GB": 0,
     }
     out, seen = [], set()
@@ -197,16 +199,20 @@ def check_overlap(root: Path) -> None:
              f"K{k}: top patients beside both topics")
         for lv in (0.25, 0.5, 0.75):
             r = summ[(summ.K == k) & (summ.level == lv)].iloc[0]
-            left, groups = set(S[k]), 0
+            left, groups, biggest = set(S[k]), 0, 0
             while left:                                 # flood fill, not scipy
-                todo, groups = [left.pop()], groups + 1
+                todo, groups, size = [left.pop()], groups + 1, 0
                 while todo:
                     a = todo.pop()
+                    size += 1
                     hit = {b for b in left if ov(S[k][a], S[k][b]) >= lv}
                     left -= hit
                     todo += hit
+                biggest = max(biggest, size)
             C.ok(r.topics_with_partner == (w >= lv).sum() and r.groups == groups and
-                 r.distinct_regions == len(set().union(*S[k].values())), f"K{k} level {lv}: counts, groups, regions")
+                 r.largest_group == biggest and
+                 r.distinct_regions == len(set().union(*S[k].values())),
+                 f"K{k} level {lv}: counts, groups, largest group, regions")
         for b in GRID:
             if b == k:
                 continue
@@ -233,6 +239,44 @@ def check_overlap(root: Path) -> None:
          "".join(p.read_text() for p in rep.iterdir()), "no BED, no region list anywhere in the output")
     C.ok(not list((root / "run").rglob("*.bed")) and not (root / "run" / "01_atac").exists(),
          "run directory still has no region set")
+    C.done()
+
+
+def check_binarize(root: Path) -> None:
+    """The BEDs the binarise stage wrote must BE the sets the overlap check
+    measured, for exactly the topics the decision kept."""
+    import pandas as pd
+    C = ft.Checks()
+    root = root.resolve()
+    out = root / "run" / "04_topics" / "binarize"
+    fam = root / "run" / "01_atac" / "region_sets" / "Topics_ntop_5000"
+    kept = ["Topic1", "Topic3", "Topic4", "Topic6"]          # K=6 less 2 and 5
+    S = top_sets(_model(root, 6)[0], ft.NTOP)
+    beds = sorted(p.name for p in fam.iterdir())
+    C.ok(beds == [f"{t}.bed" for t in kept], f"family folder holds exactly the kept topics: {beds}")
+    for t in kept:
+        rows = [l.split("\t") for l in (fam / f"{t}.bed").read_text().splitlines() if l]
+        C.ok(all(len(r) == 3 for r in rows), f"{t}.bed: three columns")
+        got = {f"{c}:{a}-{b}" for c, a, b in rows}
+        C.ok(got == S[t] and len(rows) == ft.NTOP,
+             f"{t}.bed: the top-{ft.NTOP} regions of that topic, recomputed")
+        C.ok(rows == sorted(rows, key=lambda r: (r[0], int(r[1]), int(r[2]))),
+             f"{t}.bed: sorted by chromosome then coordinate (TRAP 10)")
+    C.ok((out / "expected_beds.txt").read_text().split() == [f"{t}.bed" for t in kept],
+         "expected_beds.txt is the G6 interface list")
+    man = (out / "binarize_manifest.tsv").read_text()
+    C.ok("exclude_obs_values\tspecimen=S3b,S3c\n" in man and f"n_cells\t{N_SCOPE}\n" in man and
+         "n_cells_excluded\t30\n" in man,
+         "manifest records the A3 scope the model was trained on")
+    C.ok("excluded_topics\tTopic2,Topic5\n" in man, "manifest records the excluded topics")
+    dec = (out / "decision.txt").read_text()
+    C.ok("K=6\n" in dec and "TOPIC_EXCLUDE=2:5\n" in dec and "TOPIC_K_SIGNED_OFF=6\n" in dec and
+         "TOPIC_EXCLUDE_SIGNED_OFF=2:5\n" in dec and "n_kept=4\n" in dec,
+         "decision.txt records both the submit values and the signed-off ones")
+    summ = pd.read_csv(out / "binarize_summary.tsv", sep="\t")
+    C.ok(sorted(summ[summ.status == "excluded"].topic) == ["Topic2", "Topic5"] and
+         len(summ[summ.status == "kept"]) == 4, "summary marks the kept and excluded topics")
+    C.ok(not (root / "run" / "01_atac" / "cistopic_obj.pkl").exists(), "the cisTopic guard stayed absent")
     C.done()
 
 
@@ -443,10 +487,12 @@ def cli(root: Path, code: Path) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["make", "plant", "check", "cli", "check-overlap"])
+    ap.add_argument("cmd", choices=["make", "plant", "check", "cli", "check-overlap",
+                                    "check-binarize"])
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--code", type=Path)
     a_ = ap.parse_args()
     {"make": lambda: make(a_.root, a_.code), "plant": lambda: plant(a_.root),
      "check": lambda: check(a_.root), "check-overlap": lambda: check_overlap(a_.root),
+     "check-binarize": lambda: check_binarize(a_.root),
      "cli": lambda: cli(a_.root, a_.code)}[a_.cmd]()

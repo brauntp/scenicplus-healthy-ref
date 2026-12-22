@@ -6,8 +6,9 @@ Written 2026-12-21 at `38900ef`, the tip of branch `aml` of
 
 > **Update 2026-12-22.** The select stage is BUILT and RUN (job 11809216): K=150 is
 > proposed, Ted's choice is PROVISIONAL at K=150 with no exclusions, pending the
-> overlap check (`slurm/aml_topics_overlap.sbatch`, built, not run). The result and
-> both decisions are in `DECISIONS_aml_scenicplus.md`. The two blockers below are
+> overlap check, which has since RUN (job 11809287) and confirmed K=150 with no
+> exclusions. Every result and decision is in `DECISIONS_aml_scenicplus.md`; the
+> overlap report's guidance on `groups` carries a correction note beside its output. The two blockers below are
 > settled; each section says how.
 > Ted confirmed all ten models on ARC the same day: `04_topics/models/K{N}/Topic{N}.pkl`,
 > 4.85 GB in total, every manifest on the same A3 input.
@@ -29,8 +30,9 @@ built.
 | `TOPIC_MALLET_MEMORY`, `TOPIC_GRID_SIGNED_OFF` | decided from the pilot, in `config/aml.env` |
 | topic K-grid array | **COMPLETE** -- job 11802798, ten tasks, all COMPLETED |
 | select | **DONE** -- job 11809216 at f94e7b1; proposed K=150, metrics disagree (Arun says 10); 9 of 150 flagged, all F3 |
-| topic overlap check | built 2026-12-22 (`aml_topics_overlap.sbatch`), NOT run -- the gate before binarising |
-| binarize, scenicplus | sbatch files still healthy-shaped, NOT started; `run_cistopic.py --stage binarize` already takes the A3 exclusion |
+| topic overlap check | **DONE** -- job 11809287 at d5a1a2b; no near-duplicates at any K, nearest-topic overlap flat across K |
+| binarize | built 2026-12-22 (`aml_topics_binarize.sbatch`), NOT run; K=150 / no exclusions signed off in `config/aml.env` |
+| scenicplus | sbatch still healthy-shaped, NOT started |
 
 MEASURED, job 11802798, ten tasks all COMPLETED, no timeouts. Elapsed by K:
 
@@ -198,7 +200,7 @@ further pilot configuration, clear that key first.
 ## Suites, and the failures that are NOT yours
 
     tests/test_aml.sh <newdir> <env prefix>          72/0
-    tests/test_aml_select.sh <newdir> <PYTHON BINARY>  42/0  <- array, select and overlap, end to end
+    tests/test_aml_select.sh <newdir> <PYTHON BINARY>  53/0  <- array, select, overlap, binarise
     tests/test_aml_sbatch.sh <newdir> <env prefix>   38/0
     tests/test_core.sh <newdir> <pairing env> <main env>
     tests/test_topics.sh <newdir> <PYTHON BINARY>    <- a binary, not a prefix
