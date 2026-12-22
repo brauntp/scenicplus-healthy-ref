@@ -124,7 +124,7 @@ input_data:
   # earlier version pointed at a separate resources/motif_annotations/,
   # which no step creates, so the motif-enrichment rule would have failed
   # on a missing file after cisTarget had loaded a 33 GiB database.
-  path_to_motif_annotations: "<CTX_DB_DIR>/motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl"
+  path_to_motif_annotations: "<MOTIF_ANNOTATIONS>"
 
 
 output_data:

@@ -28,6 +28,14 @@
 #   bash 03_pipeline/make_config.sh --out /tmp/c.yaml   # elsewhere
 #   bash 03_pipeline/make_config.sh --check-only        # validate, write nothing
 #
+#   --db-dir / --db-prefix / --motif-annotations override the cisTarget database
+#   this config names. They exist because the AML build runs SCENIC+ TWICE on one
+#   RUN_DIR -- once per database arm (Ted 2026-12-22) -- and the config is sourced
+#   AFTER the environment in every job here, so an environment variable cannot
+#   carry the arm in. Omitted, each falls back to the config file's own value and
+#   the rendered YAML is byte-identical to what this script wrote before they
+#   existed.
+#
 # UNREACHED ENTRIES: the template names two inputs the DAG does not open in our
 # situation -- the cisTopic object and the separate RNA h5ad, both inputs to
 # prepare_GEX_ACC. This script reports them rather than erroring, because a
@@ -71,6 +79,9 @@ esac
 
 TEMPLATE="${REPO_ROOT}/03_pipeline/config.template.yaml"
 OUT=""                                   # build 2: default RUN_DIR/05_scenicplus/config.yaml (set below)
+DB_DIR_OVERRIDE=""                       # empty = use the config file's CISTARGET_DB_DIR
+DB_PREFIX_OVERRIDE=""                    # empty = use the config file's DB_PREFIX
+MOTIF_ANN_OVERRIDE=""                    # empty = <db dir>/motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl
 CHECK_ONLY=0
 FORCE=0
 
@@ -78,6 +89,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --out)        OUT="${2:?--out needs a path}"; shift 2 ;;
         --out=*)      OUT="${1#*=}"; shift ;;
+        --db-dir)     DB_DIR_OVERRIDE="${2:?--db-dir needs a path}"; shift 2 ;;
+        --db-dir=*)   DB_DIR_OVERRIDE="${1#*=}"; shift ;;
+        --db-prefix)  DB_PREFIX_OVERRIDE="${2:?--db-prefix needs a value}"; shift 2 ;;
+        --db-prefix=*) DB_PREFIX_OVERRIDE="${1#*=}"; shift ;;
+        --motif-annotations)   MOTIF_ANN_OVERRIDE="${2:?--motif-annotations needs a path}"; shift 2 ;;
+        --motif-annotations=*) MOTIF_ANN_OVERRIDE="${1#*=}"; shift ;;
         --check-only) CHECK_ONLY=1; shift ;;
         --force)      die "--force is not available in build 2: outputs are never overwritten" ;;
         -h|--help)    sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -101,11 +118,17 @@ set -a; . "$B2_ENV"; set +a
 : "${H5MU_GROUP_KEY:?build2.env did not define H5MU_GROUP_KEY}"
 : "${CISTARGET_DB_DIR:?build2.env did not define CISTARGET_DB_DIR}"
 : "${DB_PREFIX:?build2.env did not define DB_PREFIX}"
+# The three overrides are applied AFTER the config is sourced, which is the whole
+# point of them: sourcing would otherwise clobber them, exactly as it clobbers an
+# exported environment variable.
+[ -n "$DB_DIR_OVERRIDE" ] && CISTARGET_DB_DIR="$DB_DIR_OVERRIDE"
+[ -n "$DB_PREFIX_OVERRIDE" ] && DB_PREFIX="$DB_PREFIX_OVERRIDE"
 GROUP_KEY="$H5MU_GROUP_KEY"
 PAIRED="${RUN_DIR}/${PAIRED_H5MU:?build2.env did not define PAIRED_H5MU}"
 [ -n "$OUT" ] || OUT="${RUN_DIR}/${D_SCPLUS:?}/config.yaml"
 CISTARGET_DB="${CISTARGET_DB_DIR}"
 N_CPU="${N_CPU:-16}"          # matches slurm/scenicplus.sbatch --cpus-per-task
+MOTIF_ANNOTATIONS="${MOTIF_ANN_OVERRIDE:-${CISTARGET_DB}/motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl}"
 
 # Derive DB_PREFIX from what is actually on disk rather than hardcoding it: the
 # prefix differs between the SCREEN build and a custom build, and guessing it
@@ -135,6 +158,7 @@ log "  PAIRED_MUDATA     = ${PAIRED}"
 log "  DB_PREFIX         = ${DB_PREFIX}"
 log "  N_CPU             = ${N_CPU}"
 log "  CELLTYPE_OBS_KEY  = ${GROUP_KEY}"
+log "  MOTIF_ANNOTATIONS = ${MOTIF_ANNOTATIONS}"
 
 # --------------------------------------------------------------------------- #
 # Substitute. sed with a delimiter that cannot appear in a path.
@@ -147,6 +171,7 @@ sed -e "s|<ABS_PATH>|${RUN_DIR}|g" \
     -e "s|<DB_PREFIX>|${DB_PREFIX}|g" \
     -e "s|<N_CPU>|${N_CPU}|g" \
     -e "s|<CELLTYPE_OBS_KEY>|${GROUP_KEY}|g" \
+    -e "s|<MOTIF_ANNOTATIONS>|${MOTIF_ANNOTATIONS}|g" \
     "$TEMPLATE" > "$RENDERED"
 
 LEFT="$(grep -oE '<[A-Z_]{3,}>' "$RENDERED" | sort -u || true)"
