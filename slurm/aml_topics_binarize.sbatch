@@ -32,7 +32,10 @@
 #
 # Usage (Ted confirms resources at submit):
 #   cd /home/groups/MaxsonBraunScratch/braunt/scenicplus_aml
-#   TOPIC_K=150 TOPIC_EXCLUDE=none sbatch --cpus-per-task=1 --mem=32G --time=02:00:00 --export=ALL,TOPIC_K,TOPIC_EXCLUDE,B2_CODE=/home/groups/MaxsonLab/braun/analysis/scenicplus-aml,B2_ENV=/home/groups/MaxsonLab/braun/analysis/scenicplus-aml/config/aml.env /home/groups/MaxsonLab/braun/analysis/scenicplus-aml/slurm/aml_topics_binarize.sbatch
+#   sbatch --cpus-per-task=1 --mem=32G --time=02:00:00 --export=ALL,TOPIC_K=150,TOPIC_EXCLUDE=none,B2_CODE=/home/groups/MaxsonLab/braun/analysis/scenicplus-aml,B2_ENV=/home/groups/MaxsonLab/braun/analysis/scenicplus-aml/config/aml.env /home/groups/MaxsonLab/braun/analysis/scenicplus-aml/slurm/aml_topics_binarize.sbatch
+# The two decision values are spelled INSIDE --export rather than as a shell
+# prefix: they then reach the job whatever the submitting shell exports, and a
+# missing one stops the job instead of being read as "no exclusions".
 # (TOPIC_EXCLUDE = 'none' or 1-based topic numbers joined by ':' e.g. 3:17 -- not
 #  commas, which sbatch --export would split.)
 # =============================================================================
