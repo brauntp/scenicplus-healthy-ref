@@ -38,6 +38,31 @@
 #   A=/home/groups/MaxsonLab/braun/analysis/scenicplus-aml
 #   sbatch --cpus-per-task=2 --mem=16G --time=00:30:00 --export=ALL,B2_CODE=$A,B2_ENV=$A/config/aml.env $A/slurm/aml_scenicplus.sbatch discovery config
 # =============================================================================
+# MEASURED RESOURCES, this build, both arms (2026-12-22/23). Healthy's figures
+# were wrong in BOTH directions, so these are what to submit, not those.
+#
+#   stage    cpus  --mem  elapsed D / C      MaxRSS D / C      jobs D / C
+#   config     2    16G   17 s / 47 s        under 0.1 G       11811022 / 11811023
+#   dryrun     2    16G   1m24 / 1m22        0.32 G / 0.32 G   11814309 / 11814310
+#   ctx        2   128G   23m18 / 58m47      5.78 G / 17.24 G  11814425 / 11814426
+#   main      16   192G   6h58 / 8h43        168.7 G / 170.6 G 11821073 / 11821074
+#   aucell     1   192G   1h09 / 1h20        167.1 G / 170.5 G 11827646 / 11827647
+#   final     16   192G   3m18 / 3m12        84.1 G / 84.3 G   11827871 / 11827872
+#   export     2    64G   33 s / 32 s        under 0.1 G       11827883 / 11827884
+#
+# D = discovery (custom database), C = comparison (prebuilt). sacct polls, so the
+# sub-minute MaxRSS figures mean "small", not a measured peak.
+#
+# main, aucell and final sit at 167-171 G against the 192 G default: an 11% margin
+# that has held four times. The comparison arm is the heavier of the two at every
+# stage, as the prebuilt database carries more motifs and TFs.
+#
+# dryrun was OOM-killed twice BEFORE commit 70026f1 -- at 16 G (11811146, 11811147)
+# and at 96 G (11812750, 11812751, peaking 67.7 and 81.9 G) -- because
+# run_pipeline.sh validated the 83 G paired MuData by reading it whole. That
+# validator now streams, which is why the stage costs 0.32 G today. If a future
+# dryrun wants tens of gigabytes again, suspect that read has come back.
+#
 #SBATCH --job-name=aml_scenicplus
 #SBATCH --partition=batch
 #SBATCH --exclude=cnode-07-[5-29],cnode-08-[1-35]
