@@ -18,6 +18,13 @@ joining each eRegulon's regions to the measured per-region coverage
 (01_db_region_arm, A12) and reporting, for every eRegulon, how much of it the
 prebuilt database can represent at all.
 
+There is a SECOND way the comparison arm can be structurally blind, and it is
+not about regions: the TF may not be in that database's motif collection at all.
+Measured 2026-12-23: of the 98 TFs behind the discovery-only eRegulons, 9 are
+absent from the comparison arm's TF universe, so no coverage would let them be
+called there. --comparison-tf-names is therefore REQUIRED, and the column it
+produces is the difference between "not called" and "could not be called".
+
 NO THRESHOLD IS APPLIED. The fraction is reported per eRegulon and the sets are
 sorted by it; where to draw a line is Ted's decision, not this script's.
 
@@ -98,14 +105,23 @@ def main(argv=None) -> int:
                     help="the comparison arm's eRegulon_direct.tsv")
     ap.add_argument("--coverage", type=Path, nargs="+", required=True,
                     help="per_region.csv file(s) written by aml_region_arm_coverage")
+    ap.add_argument("--comparison-tf-names", type=Path, required=True,
+                    help="the comparison arm's tf_names.txt: its whole TF universe, "
+                         "not just the TFs it called. A discovery-only eRegulon whose "
+                         "TF is absent here could never have been called in that arm.")
     ap.add_argument("--out-dir", type=Path, required=True)
     a = ap.parse_args(argv)
 
     cov = read_coverage(a.coverage)
+    univ = {ln.strip() for ln in a.comparison_tf_names.read_text().splitlines() if ln.strip()}
+    if not univ:
+        sys.exit(f"ERROR: {a.comparison_tf_names} is empty. That file is the comparison "
+                 "arm's TF universe; an empty one would mark every eRegulon untestable.")
     disc, comp = read_eregulons(a.discovery), read_eregulons(a.comparison)
     disc_e = per_eregulon(disc, cov)
     comp_names = set(comp["eRegulon_name"])
     disc_e["in_comparison_arm"] = disc_e["eRegulon_name"].isin(comp_names)
+    disc_e["tf_in_comparison_universe"] = disc_e["TF"].isin(univ)
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
     disc_e.to_csv(a.out_dir / "discovery_eregulon_coverage.tsv", sep="\t", index=False)
@@ -115,6 +131,8 @@ def main(argv=None) -> int:
     pd.Series(only_comp, name="eRegulon_name").to_csv(
         a.out_dir / "comparison_only_eregulons.tsv", sep="\t", index=False)
 
+    untestable = absent[~absent["tf_in_comparison_universe"]]
+    testable = absent[absent["tf_in_comparison_universe"]]
     n_cov_rows = int(disc_e["n_region_rows"].sum())
     lines = [
         "ARM COVERAGE REPORTED",
@@ -123,6 +141,10 @@ def main(argv=None) -> int:
         f"comparison eRegulons        : {len(comp_names):,}",
         f"in BOTH arms                : {int(disc_e['in_comparison_arm'].sum()):,}",
         f"discovery only              : {len(absent):,}",
+        f"  TF not in comparison db   : {len(untestable):,} "
+        f"({untestable['TF'].nunique()} TF(s): {', '.join(sorted(untestable['TF'].unique())) or '-'})",
+        f"  TF present, not called    : {len(testable):,} "
+        f"({testable['TF'].nunique()} TF(s))",
         f"comparison only             : {len(only_comp):,}",
         "",
         f"region rows scored          : {n_cov_rows:,}",
@@ -137,6 +159,11 @@ def main(argv=None) -> int:
         "  fraction near 1 means the comparison arm could see the regions and did",
         "  not call the eRegulon -- that absence is a result worth following.",
         "  NO CUTOFF IS APPLIED HERE. Where the line falls is Ted's decision.",
+        "",
+        "  Read tf_in_comparison_universe FIRST. Where it is False the comparison",
+        "  arm has no motif for that TF, so it could not have called the eRegulon at",
+        "  any coverage, and frac_measurable says nothing. Only rows where it is",
+        "  True are absences the comparison arm actually had the means to test.",
         "",
         "  'not in coverage tables' counts regions absent from the per_region files",
         "  given to --coverage. It should be 0 when every region family measured by",

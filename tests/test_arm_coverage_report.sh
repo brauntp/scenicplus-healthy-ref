@@ -51,7 +51,12 @@ hdr=$'Region\tGene\tTF\tis_extended\teRegulon_name'
   for i in 5 6 7 8 9 10; do echo "chr1,${i}000,${i}500,chr1:${i}000-${i}500,measurable,x"; done
 } > "$RUN/cov.csv"
 
+# The comparison arm's TF universe: every fixture TF EXCEPT BLIND. So BLIND is
+# absent from that arm because it COULD NOT be called there, while SEEN is absent
+# having been testable -- the distinction the column exists for.
+printf 'BOTH\nSEEN\nCONLY\n' > "$RUN/tf_univ.txt"
 run() { "$PY" "$S" --discovery "$RUN/disc.tsv" --comparison "$RUN/comp.tsv" \
+        --comparison-tf-names "$RUN/tf_univ.txt" \
         --coverage "$@" --out-dir "$RUN/out" > "$RUN/log.txt" 2>&1; }
 
 echo "== the report =="
@@ -69,17 +74,26 @@ grep -qE "not in the audit +: 1" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "repor
 grep -q "CONLY_direct" "$RUN/out/comparison_only_eregulons.tsv" && ok "comparison-only eRegulon reported" || bad "comparison-only"
 grep -q "SEEN_direct_-/+" "$RUN/out/comparison_only_eregulons.tsv" && ok "same TF, opposite sign counts as a DIFFERENT eRegulon" || { bad "sign matching"; cat "$RUN/out/comparison_only_eregulons.tsv"; }
 grep -q "NO CUTOFF IS APPLIED" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "states that no threshold was applied" || bad "no-cutoff statement"
+awk -F'\t' '$1=="BLIND_direct_+/+"{exit !($9=="False")}' "$A" && ok "BLIND: TF absent from the comparison universe -> False" || { bad "universe column BLIND"; head -2 "$A"; }
+awk -F'\t' '$1=="SEEN_direct_+/+"{exit !($9=="True")}' "$A" && ok "SEEN: TF present in the comparison universe -> True" || { bad "universe column SEEN"; sed -n 3p "$A"; }
+grep -qE "TF not in comparison db +: 1 \(1 TF\(s\): BLIND\)" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "report names the untestable TF" || { bad "untestable count"; grep "comparison db" "$RUN/out/ARM_COVERAGE_REPORT.txt"; }
+grep -qE "TF present, not called +: 1" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "report counts the testable absence" || { bad "testable count"; grep "not called" "$RUN/out/ARM_COVERAGE_REPORT.txt"; }
+grep -q "Read tf_in_comparison_universe FIRST" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "report says to read the universe column first" || bad "reading order guidance"
 grep -qE "in BOTH arms +: 1" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "counts the shared eRegulon" || { bad "shared count"; grep BOTH "$RUN/out/ARM_COVERAGE_REPORT.txt"; }
 
 echo "== refusals and edge cases =="
 rm -rf "$RUN/out"
 sed 's/^Region/RegionX/' "$RUN/disc.tsv" > "$RUN/bad_cols.tsv"
-"$PY" "$S" --discovery "$RUN/bad_cols.tsv" --comparison "$RUN/comp.tsv" --coverage "$RUN/cov.csv" --out-dir "$RUN/out" > "$RUN/c1.txt" 2>&1
+"$PY" "$S" --discovery "$RUN/bad_cols.tsv" --comparison "$RUN/comp.tsv" --comparison-tf-names "$RUN/tf_univ.txt" --coverage "$RUN/cov.csv" --out-dir "$RUN/out" > "$RUN/c1.txt" 2>&1
 [[ $? -ne 0 ]] && grep -q "lacks column" "$RUN/c1.txt" && ok "refuses a renamed column instead of guessing" || { bad "column refusal"; tail -3 "$RUN/c1.txt"; }
 { cat "$RUN/cov.csv"; echo "chr1,1000,1500,chr1:1000-1500,unmeasurable_in_prebuilt_db,x"; } > "$RUN/cov_conflict.csv"
 rm -rf "$RUN/out"
-"$PY" "$S" --discovery "$RUN/disc.tsv" --comparison "$RUN/comp.tsv" --coverage "$RUN/cov_conflict.csv" --out-dir "$RUN/out" > "$RUN/c2.txt" 2>&1
+"$PY" "$S" --discovery "$RUN/disc.tsv" --comparison "$RUN/comp.tsv" --comparison-tf-names "$RUN/tf_univ.txt" --coverage "$RUN/cov_conflict.csv" --out-dir "$RUN/out" > "$RUN/c2.txt" 2>&1
 [[ $? -ne 0 ]] && grep -q "two different healthy_arm" "$RUN/c2.txt" && ok "refuses coverage tables that disagree" || { bad "conflict refusal"; tail -3 "$RUN/c2.txt"; }
+: > "$RUN/tf_empty.txt"
+rm -rf "$RUN/out"
+"$PY" "$S" --discovery "$RUN/disc.tsv" --comparison "$RUN/comp.tsv" --comparison-tf-names "$RUN/tf_empty.txt" --coverage "$RUN/cov.csv" --out-dir "$RUN/out" > "$RUN/c3.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "is empty" "$RUN/c3.txt" && ok "refuses an empty TF universe" || { bad "empty universe refusal"; tail -3 "$RUN/c3.txt"; }
 head -8 "$RUN/cov.csv" > "$RUN/cov_short.csv"
 rm -rf "$RUN/out"; run "$RUN/cov_short.csv"
 grep -qE "not in coverage tables +: [1-9]" "$RUN/out/ARM_COVERAGE_REPORT.txt" && ok "counts regions missing from the coverage tables" || { bad "missing-region count"; grep "coverage tables" "$RUN/out/ARM_COVERAGE_REPORT.txt"; }
@@ -101,6 +115,7 @@ eval "$(grep -E '^(D_REPORT|D_REGION_ARM|SCPLUS_(DISCOVERY|COMPARISON)_DIR|REGIO
 mkdir -p "$RD/$SCPLUS_DISCOVERY_DIR" "$RD/$SCPLUS_COMPARISON_DIR" "$RD/$D_REGION_ARM"
 cp "$RUN/disc.tsv" "$RD/$SCPLUS_DISCOVERY_DIR/eRegulon_direct.tsv"
 cp "$RUN/comp.tsv" "$RD/$SCPLUS_COMPARISON_DIR/eRegulon_direct.tsv"
+cp "$RUN/tf_univ.txt" "$RD/$SCPLUS_COMPARISON_DIR/tf_names.txt"
 for F in $REGION_ARM_FAMILIES; do cp "$RUN/cov.csv" "$RD/$D_REGION_ARM/$F.per_region.csv"; done
 printf 'REGION ARM COVERAGE REPORTED\nfixture\n' > "$RD/$D_REGION_ARM/REGION_ARM_RESULT.txt"
 SB="$CODE/slurm/aml_arm_coverage_report.sbatch"
@@ -121,6 +136,11 @@ EXTRA="$RD/$D_REGION_ARM/NotAFamily.per_region.csv"; cp "$RUN/cov.csv" "$EXTRA"
 sb > "$RUN/sb_extrafam.txt" 2>&1
 [[ $? -ne 0 ]] && grep -q "per_region.csv files exist but" "$RUN/sb_extrafam.txt" && ok "sbatch refuses a coverage family not named in the config" || { bad "family count gate"; tail -3 "$RUN/sb_extrafam.txt"; }
 mv "$EXTRA" "$RUN/extra.saved"
+
+mv "$RD/$SCPLUS_COMPARISON_DIR/tf_names.txt" "$RUN/tfn.saved"
+sb > "$RUN/sb_notf.txt" 2>&1
+[[ $? -ne 0 ]] && grep -q "tf_names.txt" "$RUN/sb_notf.txt" && ok "sbatch refuses without the comparison arm's TF universe" || { bad "tf_names gate"; tail -3 "$RUN/sb_notf.txt"; }
+mv "$RUN/tfn.saved" "$RD/$SCPLUS_COMPARISON_DIR/tf_names.txt"
 
 sb > "$RUN/sb_run.txt" 2>&1 && ok "sbatch exit 0" || { bad "sbatch exit 0"; tail -8 "$RUN/sb_run.txt"; }
 O="$RD/$D_REPORT/arm_coverage"

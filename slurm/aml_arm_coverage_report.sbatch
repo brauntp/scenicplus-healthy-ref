@@ -48,6 +48,11 @@ COMP="$RUN_DIR/$SCPLUS_COMPARISON_DIR/eRegulon_direct.tsv"
 for F in "$DISC" "$COMP"; do
     [[ -s "$F" ]] || b2_die "eRegulon table missing or empty: $F (run '<arm> main' first)"
 done
+# The comparison arm's whole TF universe, not just the TFs it called: 9 of the 98
+# TFs behind the discovery-only eRegulons are absent from it (2026-12-23), and
+# those absences are structural, not findings.
+COMP_TFS="$RUN_DIR/$SCPLUS_COMPARISON_DIR/tf_names.txt"
+[[ -s "$COMP_TFS" ]] || b2_die "comparison arm tf_names.txt missing or empty: $COMP_TFS"
 
 [[ -n "$REGION_ARM_FAMILIES" ]] || b2_die "REGION_ARM_FAMILIES is empty"
 read -r -a FAMS <<< "$REGION_ARM_FAMILIES"
@@ -71,7 +76,7 @@ b2_activate "$PAIRING_ENV"
 b2_env_record "$OUT"
 
 python "$B2_CODE/05_report/arm_coverage_report.py" \
-    --discovery "$DISC" --comparison "$COMP" \
+    --discovery "$DISC" --comparison "$COMP" --comparison-tf-names "$COMP_TFS" \
     --coverage "${COV[@]}" --out-dir "$OUT" 2>&1 | tee "$OUT/run.log"
 RC=${PIPESTATUS[0]}
 
