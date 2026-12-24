@@ -1,0 +1,26 @@
+# Control panel for the SCENIC+ arm link calls (stage 06_link_calls). hg38, BED (0-based start, end exclusive).
+# Columns: chrom, start, end, gene. Reported only (ruling 1b): a control that is not recovered flags a rule, it does not disqualify it.
+# Each interval was shown to Ted with its source and approved by him on 2026-12-24 (time in brackets).
+#
+# GATA2  -110 kb distal enhancer [11:54]. Smeenk et al., Cancer Discov 2021, doi 10.1158/2159-8290.CD-20-1793, Fig. 3E legend:
+#        chr3:128322411-128323124. Human (CRISPR scan in MUTZ3). The legend names no build; the paper aligns to hg19. Placed on
+#        GRCh38 by exact sequence identity (one match). Contained in the human GATA2 "-117" element of Subramanian 2023 Table S4.
+# RUNX1  +22/+23 kb intronic enhancer (eR1) [11:58]. Subramanian et al., Blood 2023, doi 10.1182/blood.2023021120, Table S4,
+#        human element RUNX1_p22, hg38 chr21:35025676-35028132 as printed (human HSPC subsets).
+# ERG    +85 kb stem cell enhancer [12:00]. Subramanian et al., Blood 2023, Table S4, human element ERG_p85,
+#        hg38 chr21:38475299-38477780 as printed.
+# CEBPA  +42 kb enhancer [12:04]. Avellino et al., Blood 2016, doi 10.1182/blood-2016-01-695759, supplemental Fig. S3:
+#        "Motifs in +42Kb enhancer (chr19:33751451-33752177)"; the supplement aligns to hg19. Placed on GRCh38 by exact
+#        sequence identity (one match).
+# SPI1   -17 kb upstream regulatory element (URE) [12:19]. Trinh et al., Blood 2021, doi 10.1182/blood.2020007920, Table S3.
+#        The paper prints no URE boundaries. The interval is the span from the "URE ChIP" amplicon (CTGTGGTAATGGGCTGTTGG /
+#        CTCTGGGCAGGGTCACAG) to the "URE" ChIRP amplicon (GCCATGAAATGCTCTGCTCT / CCTAGCCCTTGGAAGGAGAC), each primer placed on
+#        GRCh38 by exact match (one match each). A construction from primers, not a printed interval.
+#
+# Printed coordinates are taken as 1-based inclusive. Source files and the placement scripts (12, 15) are on the SSD:
+# computational_workspace/2026-12-24-scenicplus-link-calls-build/{panel_sources,scripts}.
+chr3	128603567	128604281	GATA2
+chr21	35025675	35028132	RUNX1
+chr21	38475298	38477780	ERG
+chr19	33260544	33261271	CEBPA
+chr11	47394788	47395630	SPI1

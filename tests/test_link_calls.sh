@@ -179,8 +179,13 @@ echo "== calling job: refusals before anything is created =="
 [[ $rc -ne 0 ]] && grep -q "input missing or empty\|sha256 MISMATCH" "$RUN/out_call_realpins.txt" \
     && ok call_with_the_real_annotation_pins_does_not_run_in_a_fixture || bad call_with_the_real_annotation_pins_does_not_run_in_a_fixture
 [[ "$(val LC_PATIENT_SHARE_DEFINITION)" == positive_rho_share && "$(val LC_EREGULON_TABLES)" == discovery=*eRegulon_direct.tsv=*\ comparison=*eRegulon_direct.tsv=* \
-   && "$(val LC_EREGULON_TABLES)" != *extended* && "$(val LC_PANEL_BED)" == none ]] \
+   && "$(val LC_EREGULON_TABLES)" != *extended* ]] \
     && ok real_config_holds_the_ruled_annotation_choices || bad real_config_holds_the_ruled_annotation_choices
+PB="$SRC/config/link_calls_panel_hg38.bed"
+[[ "$(val LC_PANEL_BED)" == */config/link_calls_panel_hg38.bed && "$(sha256sum "$PB" | cut -d' ' -f1)" == "$(val LC_PANEL_BED_SHA256)" ]] \
+    && ok panel_file_in_repo_matches_its_pin || bad panel_file_in_repo_matches_its_pin
+[[ "$(grep -v '^#' "$PB" | awk -F'\t' 'NF==4 && $3>$2 && $2~/^[0-9]+$/ {print $4}' | sort | tr '\n' ' ')" == "$(val LC_PANEL_GENES | tr ' ' '\n' | sort | tr '\n' ' ')" \
+   && "$(grep -vc '^#' "$PB")" == 5 ]] && ok panel_file_is_one_4_column_interval_per_ruled_gene || bad panel_file_is_one_4_column_interval_per_ruled_gene
 refuse_call call_share_definition_open "LC_PATIENT_SHARE_DEFINITION is empty" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_PATIENT_SHARE_DEFINITION="
 refuse_call call_bad_calibration_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_CALIBRATION_TABLE_SHA256=$ZERO"
 refuse_call call_bad_r2g_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_R2G_SHA256=$ZERO"

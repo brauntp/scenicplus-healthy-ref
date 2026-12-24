@@ -262,6 +262,7 @@ def make(root: Path, code: Path) -> None:
         "LC_CN_MIN_BP": CN_MIN, "LC_CN_MAX_BP": CN_MAX, "LC_SYN_PAIRS": 40,
         "LC_SYN_K": '"3 5"', "LC_NULL_SAMPLE_PER_GENE": 20, "LC_BLOCK_ROWS": 64,
         "LC_PANEL_GENES": '"LG01 LG02 NOSUCHGENE"',
+        "LC_PANEL_BED": "none",          # the calibration fixture runs without a panel; calls.env.lines sets the fixture's
     }
     out, seen = [], set()
     for line in (code / "config" / "aml.env").read_text().splitlines():
