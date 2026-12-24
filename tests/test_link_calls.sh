@@ -174,9 +174,13 @@ refuse_call() {   # refuse_call NAME PATTERN CONFIG_LINES...
 }
 
 echo "== calling job: refusals before anything is created =="
-( cd "$RD" && bash "$SBC" ) > "$RUN/out_call_open.txt" 2>&1
-grep -q "LC_PATIENT_SHARE_DEFINITION is empty\|LC_R2G_SHA256 is empty\|LC_EREGULON_TABLES is empty\|LC_SPINE is empty" "$RUN/out_call_open.txt" \
-    && ok call_refuses_while_an_OPEN_key_is_empty || bad call_refuses_while_an_OPEN_key_is_empty
+# the real annotation pins name ARC files; with only the fixture's base keys replaced the job must not start
+( cd "$RD" && bash "$SBC" ) > "$RUN/out_call_realpins.txt" 2>&1; rc=$?
+[[ $rc -ne 0 ]] && grep -q "input missing or empty\|sha256 MISMATCH" "$RUN/out_call_realpins.txt" \
+    && ok call_with_the_real_annotation_pins_does_not_run_in_a_fixture || bad call_with_the_real_annotation_pins_does_not_run_in_a_fixture
+[[ "$(val LC_PATIENT_SHARE_DEFINITION)" == positive_rho_share && "$(val LC_EREGULON_TABLES)" == discovery=*eRegulon_direct.tsv=*\ comparison=*eRegulon_direct.tsv=* \
+   && "$(val LC_EREGULON_TABLES)" != *extended* && "$(val LC_PANEL_BED)" == none ]] \
+    && ok real_config_holds_the_ruled_annotation_choices || bad real_config_holds_the_ruled_annotation_choices
 refuse_call call_share_definition_open "LC_PATIENT_SHARE_DEFINITION is empty" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_PATIENT_SHARE_DEFINITION="
 refuse_call call_bad_calibration_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_CALIBRATION_TABLE_SHA256=$ZERO"
 refuse_call call_bad_r2g_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_R2G_SHA256=$ZERO"
