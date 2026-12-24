@@ -1,7 +1,9 @@
 # SCENIC+ on the GLUE-integrated healthy hematopoietic reference
 
-> **Branch `build2`:** re-run on the GLUE build-2 reference -- read [RUNBOOK_BUILD2.md](RUNBOOK_BUILD2.md) and
-> `config/build2.env` first. Build 1 as run is tag `build1`; the text below describes build 1.
+> **`main` is build 2**, the re-run on the GLUE build-2 reference: read [RUNBOOK_BUILD2.md](RUNBOOK_BUILD2.md) and
+> `config/build2.env` first. Build 1 is retired: it was run on a scATAC analysis in which the emulsions
+> were not properly demultiplexed. It is kept only as tag `build1`. Apart from the Branches section, the
+> text below still describes build 1.
 
 Peak-to-gene regulatory linkage from an **unpaired** scRNA + scATAC reference
 co-embedded with scGLUE, run on SLURM (ARC).
@@ -11,6 +13,16 @@ reach ARC, so every script validates its own inputs, fails loudly, and logs what
 it did. Nothing here assumes a successful previous step.
 
 ---
+
+## Branches
+
+| Ref | What it holds | Tag of record |
+|---|---|---|
+| `main` | Healthy reference eGRN, build 2 | `healthy_ref-build2` |
+| `aml` (branch) | AML eGRN run, built on build 2. Kept separate from `main` on purpose (Ted Braun, 2026-12-23), not merged | none yet |
+| `build1` (tag) | Healthy build 1 as run, August 2026. Retired, do not use | `build1` |
+
+The branch `build2` points at the same commit as the tag `healthy_ref-build2`.
 
 ## The one design decision that matters
 
