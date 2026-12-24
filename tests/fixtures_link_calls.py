@@ -208,6 +208,36 @@ def make(root: Path, code: Path) -> None:
     (run / "02_pairing" / "SHA256SUMS").write_text(
         f"{sha(comp)}  metacell_donor_composition_rna.tsv\n{'0' * 64}  purity.tsv\n")
 
+    # --- annotation inputs of the calling job -------------------------------------
+    gW, gB = lg[0][2], lg[1][2]
+    r2g = ss.rename(columns={"Name": "region", "Gene": "target"})[["target", "region"]].copy()
+    r2g["importance"] = np.round(np.linspace(0.001, 0.9, len(r2g)), 6)
+    r2g["rho"] = np.round(np.linspace(-0.4, 0.8, len(r2g)), 6)
+    r2g["Distance"] = ss.Distance.to_numpy()
+    r2g.to_csv(run / "05_scenicplus_discovery" / "region_to_gene_adj.tsv", sep="\t", index=False)
+    ecols = ["Region", "Gene", "TF", "is_extended", "eRegulon_name"]
+    pd.DataFrame([(pname[pW], gW, "TFB", False, "TFB_direct_+/+"), (pname[pW], gW, "TFA", False, "TFA_direct_+/+"),
+                  (pname[pW], "OG01", "TFZ", False, "TFZ_direct_+/+")], columns=ecols).to_csv(
+        run / "05_scenicplus_discovery" / "eRegulon_direct.tsv", sep="\t", index=False)
+    (run / "05_scenicplus_comparison").mkdir()
+    pd.DataFrame([(pname[pW], gW, "TFC", False, "TFC_direct_+/+"), (pname[pB], gB, "TFA", False, "TFA_direct_+/+")],
+                 columns=ecols).to_csv(run / "05_scenicplus_comparison" / "eRegulon_direct.tsv", sep="\t", index=False)
+    # spine: one element holds pW's centre; one ENDS at pB's centre (end is exclusive, so it does not hold it);
+    # one holds pONE's centre; one sits on a protein-coding TSS. `sources` carries specimen ids that must never surface.
+    cW, cB, cONE = ((peaks[i][1] + peaks[i][2]) // 2 for i in (pW, pB, pONE))
+    tssc, tsst = lg[4][3], lg[4][4]
+    spine_rows = [(peaks[pW][0], cW - 600, cW + 400, 7), (peaks[pB][0], cB - 900, cB, 3),
+                  (peaks[pONE][0], cONE, cONE + 1, 1), (tssc, tsst - 100, tsst + 900, 12)]
+    sp = pd.DataFrame(spine_rows, columns=["chrom", "start", "end", "n_patients"])
+    sp.insert(0, "element_id", [f"{c}:{a_}-{b_}" for c, a_, b_, _ in spine_rows])
+    sp["blacklist_flag"] = 0
+    sp["sources"] = "SPECIMEN-77-00001,SPECIMEN-77-00002"
+    spine = root / "spine.tsv"
+    sp.to_csv(spine, sep="\t", index=False)
+    panel = root / "panel.bed"
+    panel.write_text(f"# fixture control intervals\n{peaks[pW][0]}\t{peaks[pW][1] + 100}\t{peaks[pW][2] + 300}\t{gW}\tfixture source\n"
+                     f"{peaks[pB][0]}\t{peaks[pB][2] + 900}\t{peaks[pB][2] + 1000}\t{gB}\tno peak here\n")
+
     # --- fake pairing env + config ---------------------------------------------------
     env = root / "fake_conda" / "envs" / "scplus-pairing"
     (env / "bin").mkdir(parents=True)
@@ -244,8 +274,21 @@ def make(root: Path, code: Path) -> None:
     if missing:
         sys.exit(f"aml.env lacks keys the fixture replaces: {sorted(missing)}")
     (code / "config" / "aml.lc.env").write_text("\n".join(out) + "\n")
+    # config lines for the calling job (appended by the test after the calibration run, whose
+    # table they pin). Rule values fit a 12-patient, 400-peak-null fixture; the real ones are in aml.env.
+    (root / "calls.env.lines").write_text("\n".join([
+        "LC_RULE_W_SUPPORT_QUANTILE=0.99", "LC_RULE_W_MIN_PATIENTS=5", "LC_RULE_W_ALPHA=0.02", "LC_RULE_MIN_METACELLS=25",
+        "LC_RULE_B_ALPHA=0.02", "LC_RULE_B_LOO_ALPHA=0.05", "LC_RULE_B_CN_ALPHA=0.05",
+        "LC_PATIENT_SHARE_DEFINITION=positive_rho_share",
+        f"LC_R2G_SHA256={sha(run / '05_scenicplus_discovery' / 'region_to_gene_adj.tsv')}",
+        "LC_EREGULON_TABLES=\"discovery=05_scenicplus_discovery/eRegulon_direct.tsv="
+        f"{sha(run / '05_scenicplus_discovery' / 'eRegulon_direct.tsv')} "
+        f"comparison=05_scenicplus_comparison/eRegulon_direct.tsv={sha(run / '05_scenicplus_comparison' / 'eRegulon_direct.tsv')}\"",
+        f"LC_SPINE={spine}", f"LC_SPINE_SHA256={sha(spine)}", f"LC_EXPECT_SPINE_ELEMENTS={len(sp)}",
+        f"LC_PANEL_BED={panel}", f"LC_PANEL_BED_SHA256={sha(panel)}"]) + "\n")
     (root / "design.json").write_text(json.dumps(
         {"expect": exp, "W": [lg[0][2], pname[pW]], "B": [lg[1][2], pname[pB]], "ONE": [lg[2][2], pname[pONE]],
+         "spine": {"W": sp.element_id[0], "ONE": sp.element_id[2], "n": len(sp)},
          "patients": list(PATIENTS), "n_per_patient": list(PATIENTS.values())}, indent=1))
     print(f"fixture: {n_mc} metacells, {NPk} peaks, {exp['candidate_pairs']} candidate pairs over "
           f"{exp['candidate_peaks']} peaks ({exp['flagged']} flagged), {exp['list_genes_with_rows']} genes with rows")
@@ -468,6 +511,125 @@ def check(root: Path) -> None:
     C.done()
 
 
+def expect_lines(counts_tsv: Path) -> None:
+    """Print LC_EXPECT_CALLS_* lines holding the counts a (diverged) run wrote down."""
+    import pandas as pd
+    cc = pd.read_csv(counts_tsv, sep="\t")
+    for q, v in zip(cc.quantity[cc.status != "reported"], cc.value[cc.status != "reported"]):
+        print(f"LC_EXPECT_CALLS_{q.upper()}={int(v)}")
+
+
+def check_calls(root: Path) -> None:
+    """The calling job against the fixture's design and against rules re-applied here, independently,
+    to the CALIBRATION table's own columns."""
+    import pandas as pd
+    C = ft.Checks()
+    root = root.resolve()
+    D = json.loads((root / "design.json").read_text())
+    out = root / "run" / "07_link_calls" / "calls"
+    cal = pd.read_csv(root / "run" / "07_link_calls" / "calibration" / "candidates_calibration.tsv.gz", sep="\t")
+    rules = dict(l.split("=", 1) for l in (root / "calls.env.lines").read_text().splitlines() if l.startswith("LC_RULE"))
+    q, kmin = rules["LC_RULE_W_SUPPORT_QUANTILE"], int(rules["LC_RULE_W_MIN_PATIENTS"])
+    aw, ab, al, ac = (float(rules[k]) for k in ("LC_RULE_W_ALPHA", "LC_RULE_B_ALPHA", "LC_RULE_B_LOO_ALPHA", "LC_RULE_B_CN_ALPHA"))
+
+    C.ok((out / "CALLS_RESULT.txt").read_text().startswith("LINK CALLS WRITTEN"), "marker line")
+    res = json.loads((out / "CALLS_RESULT.txt").read_text().split("\n", 1)[1])
+    C.ok(res["calls_recomputed_from_the_object"] is True and res["rules"]["routeW"]["min_supporting_patients"] == kmin
+         and res["rules"]["routeB"]["alpha_copy_number_window"] == ac, "result records the rules it applied")
+    C.ok(not (out / "DIVERGED_candidates_calls.tsv.gz").exists(), "no DIVERGED table beside a passing run")
+    T = pd.read_csv(out / "candidates_calls.tsv.gz", sep="\t", keep_default_na=False, na_values=[""])
+    C.ok(len(T) == D["expect"]["candidate_pairs"] and not T.duplicated(["gene", "peak"]).any(), "one row per candidate pair, no merging")
+    rp = pd.read_csv(out / "calibration_reproduced.tsv", sep="\t")
+    C.ok(len(rp) == 13 and (rp.status == "PASS").all() and (rp.rows_differing == 0).all(), "all 13 calibration columns reproduced")
+
+    # the rules, re-applied to the calibration table (the way scripts/11_rule_counts.py read the real one)
+    w = (cal[f"routeW_patients_above_own_null_q{q}"] >= kmin) & (cal.routeW_median_rho > 0) & (cal.routeW_median_null_position <= aw)
+    b = ((cal.routeB_rho > 0) & (cal.routeB_null_position <= ab) & (cal.routeB_leave_one_out_null_position <= al)
+         & (cal.routeB_copy_number_window_position <= ac))
+    lab = np.where(w & b, "both", np.where(w, "W", np.where(b, "B", "none")))
+    C.ok((T.routeW_call.to_numpy() == w.to_numpy()).all() and (T.routeB_call.to_numpy() == b.to_numpy()).all()
+         and (T.route.to_numpy() == lab).all(), "calls equal the rules applied independently to the calibration table")
+    C.ok(w.sum() > 0 and b.sum() > 0 and (~w & ~b).sum() > 0, "fixture has Route W calls, Route B calls and uncalled pairs")
+    cc = pd.read_csv(out / "call_counts.tsv", sep="\t").set_index("quantity")
+    C.ok((cc.status[cc.status != "reported"] == "PASS").all() and int(cc.value["w_pairs"]) == int(w.sum())
+         and int(cc.value["b_pairs"]) == int(b.sum()) and int(cc.value["either_pairs"]) == int((w | b).sum())
+         and int(cc.value["either_peaks"]) == cal.peak[w | b].nunique(), "call counts PASS and equal the independent counts")
+    neg = (T.routeW_median_rho <= 0) | T.routeW_median_rho.isna()
+    C.ok(not T.routeW_call[neg].any() and not T.routeB_call[(T.routeB_rho <= 0) | T.routeB_rho.isna()].any()
+         and (T.routeB_rho < 0).any(), "no negative pair is called; negative pairs are stored")
+
+    def row(key):
+        g, p = D[key]
+        r = T[(T.gene == g) & (T.peak == p)]
+        assert len(r) == 1, (key, len(r))
+        return r.iloc[0]
+    rW, rB, rONE = row("W"), row("B"), row("ONE")
+    NP = len(D["patients"])
+    C.ok(bool(rW.routeW_call) and rW.route in ("W", "both") and rW.routeW_patients_supporting >= kmin, "planted within-patient pair is a Route W call")
+    C.ok(bool(rB.routeB_call) and not bool(rB.routeW_call) and rB.route == "B", "planted between-patient pair is a Route B call only")
+    C.ok(not bool(rONE.routeW_call) and rONE.routeW_patients_supporting <= 2, "pair carried by one patient is not a Route W call")
+    C.ok(rONE.routeW_largest_single_patient_share > 3 * rW.routeW_largest_single_patient_share
+         and 1 / NP <= rW.routeW_largest_single_patient_share < 2 / NP,
+         "largest single-patient share (positive_rho_share): near 1/n for the shared pair, several times that for the one-patient pair",
+         f"{rONE.routeW_largest_single_patient_share} {rW.routeW_largest_single_patient_share}")
+    sys.path.insert(0, str(HERE.parent / "06_link_calls"))
+    import call_links as CL
+    Wt = np.array([[0.5, 0.5, -0.2, np.nan], [0.9, 0.0, 0.0, 0.0], [-0.1, -0.2, np.nan, 0.0]], dtype=np.float32)
+    st = np.array([[1, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0]], dtype=bool)
+    C.ok(np.allclose(CL.patient_share(Wt, st, [10, 30, 5, 5], "positive_rho_share"), [0.5, 1.0, np.nan], equal_nan=True)
+         and np.allclose(CL.patient_share(Wt, st, [10, 30, 5, 5], "supporting_metacell_share"), [0.75, 1.0, np.nan], equal_nan=True),
+         "both share definitions on a hand-worked case")
+    C.ok(T.routeW_largest_single_patient_share.dropna().between(1 / NP - 1e-9, 1).all(), "share lies between 1/n and 1")
+
+    # annotation
+    r2g = pd.read_csv(root / "run" / "05_scenicplus_discovery" / "region_to_gene_adj.tsv", sep="\t").set_index(["region", "target"])
+    m = r2g.reindex(pd.MultiIndex.from_frame(T[["peak", "gene"]]))
+    C.ok(np.allclose(T.scenicplus_rho, m.rho.to_numpy(), atol=6e-6) and np.allclose(T.scenicplus_importance, m.importance.to_numpy(), atol=6e-6)
+         and T.scenicplus_rho.notna().all(), "SCENIC+ rho and importance joined on (region, gene) for every pair")
+    C.ok(rW.eregulon_tfs == "TFA;TFB;TFC" and rW.eregulon_arms == "comparison;discovery" and rB.eregulon_tfs == "TFA"
+         and rB.eregulon_arms == "comparison" and pd.isna(rONE.eregulon_tfs), "eRegulon TFs and arms per pair; another gene's row on the same peak is not used")
+    C.ok(int((T.eregulon_tfs.notna()).sum()) == 2, "only the two annotated pairs carry eRegulon TFs")
+    C.ok(rW.spine_element_id == D["spine"]["W"] and rW.spine_n_patients == 7 and rONE.spine_element_id == D["spine"]["ONE"]
+         and pd.isna(rB.spine_element_id) and pd.isna(rB.spine_n_patients), "spine element holds the peak CENTRE; an element ending at the centre does not")
+    C.ok(str(rW.spine_element_reaches_protein_coding_tss_zone) == "False" and int(T.spine_element_id.notna().sum()) >= 2, "spine TSS-zone flags present")
+    called = T[T.routeW_call | T.routeB_call]
+    ok_near = True
+    for g, d in called.groupby("gene"):
+        c = ((d.start + d.end) // 2).to_numpy()
+        for i, (_, r) in enumerate(d.iterrows()):
+            want = np.nan if len(d) == 1 else np.abs(np.delete(c, i) - c[i]).min()
+            ok_near &= (pd.isna(r.nearest_other_called_peak_same_gene_bp) and np.isnan(want)) or r.nearest_other_called_peak_same_gene_bp == want
+    C.ok(ok_near and T.nearest_other_called_peak_same_gene_bp[~(T.routeW_call | T.routeB_call)].isna().all()
+         and called.nearest_other_called_peak_same_gene_bp.notna().any(), "distance to the nearest other called peak of the same gene (brute force)")
+
+    # BED files and the panel
+    for name, mask in (("routeW", T.routeW_call), ("routeB", T.routeB_call), ("either", T.routeW_call | T.routeB_call)):
+        bed = pd.read_csv(out / f"called_peaks_{name}.bed", sep="\t", header=None, names=["chrom", "start", "end", "genes"])
+        want = set(zip(T.chrom[mask], T.start[mask], T.end[mask]))
+        C.ok(set(zip(bed.chrom, bed.start, bed.end)) == want and len(bed) == len(want) and bed.genes.str.len().gt(0).all(), f"BED {name}: one line per called peak")
+    pr = pd.read_csv(out / "panel_report.tsv", sep="\t")
+    C.ok(len(pr) == 2 and bool(pr.recovered[0]) and pr.candidate_pairs_overlapping[0] == 1 and pr.peaks[0] == D["W"][1]
+         and not bool(pr.recovered[1]) and pr.candidate_pairs_overlapping[1] == 0, "panel: an interval on a called peak is recovered; an interval with no peak is reported as not")
+
+    # identifiers and records
+    key = pd.read_csv(out / "patient_key.DO_NOT_EXPORT.tsv", sep="\t")
+    calkey = pd.read_csv(root / "run" / "07_link_calls" / "calibration" / "patient_key.DO_NOT_EXPORT.tsv", sep="\t")
+    C.ok(key.equals(calkey), "same seed: the patient index is the calibration's")
+    leak = []
+    for f in out.iterdir():
+        if f.name in ("patient_key.DO_NOT_EXPORT.tsv", "SHA256SUMS", "run.log", "provenance.txt", "inputs_sha256.tsv") or f.suffix == ".txt" and f.name != "CALLS_RESULT.txt":
+            continue
+        txt = gzip.open(f, "rt").read() if f.suffix == ".gz" else f.read_text()
+        if any(pid in txt for pid in D["patients"]) or "SPECIMEN-77" in txt:
+            leak.append(f.name)
+    C.ok(not leak, "no patient id and no spine specimen id in any exported file", str(leak))
+    inp = pd.read_csv(out / "inputs_sha256.tsv", sep="\t")
+    C.ok(len(inp) == 12 and all(sha(p) == h for p, h in zip(inp.input, inp.sha256)), "inputs_sha256.tsv: all 12 inputs, correct hashes")
+    prov = (out / "provenance.txt").read_text()
+    C.ok("commit=" in prov and "commit=unknown" not in prov and "step=aml_link_calls_call" in prov, "provenance names the step and commit")
+    C.done()
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -477,10 +639,18 @@ if __name__ == "__main__":
     m.add_argument("--code", type=Path, required=True)
     c = sub.add_parser("check")
     c.add_argument("--root", type=Path, required=True)
+    c2 = sub.add_parser("check_calls")
+    c2.add_argument("--root", type=Path, required=True)
+    e = sub.add_parser("expect_lines")
+    e.add_argument("--counts", type=Path, required=True)
     a = ap.parse_args()
     if a.cmd == "unit":
         unit()
     elif a.cmd == "make":
         make(a.root, a.code)
+    elif a.cmd == "check_calls":
+        check_calls(a.root)
+    elif a.cmd == "expect_lines":
+        expect_lines(a.counts)
     else:
         check(a.root)

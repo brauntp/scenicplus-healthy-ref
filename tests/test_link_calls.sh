@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# tests/test_link_calls.sh -- stage 06_link_calls, the calibration job
+# tests/test_link_calls.sh -- stage 06_link_calls, the calibration job and the calling job
 # =============================================================================
 #   tests/test_link_calls.sh <new run dir> <PYTHON BINARY>
 #
@@ -135,6 +135,95 @@ for F in candidates_calibration.tsv.gz grid_routeW.tsv grid_routeB.tsv synthetic
     cmp -s <(gzip -cdf "$A/$F") <(gzip -cdf "$OUT/$F") || { same=0; echo "differs: $F"; }
 done
 [[ $same -eq 1 ]] && ok rerun_is_identical || bad rerun_is_identical
+
+# =============================================================================
+# the CALLING job (slurm/aml_link_calls_call.sbatch) on the calibration just written
+# =============================================================================
+SBC="$CODE/slurm/aml_link_calls_call.sbatch"
+OUTC="$RD/07_link_calls/calls"
+echo "== the calling job: static checks and the real config =="
+"$PY" "$SRC/tests/check_static.py" --repo "$CODE" --python "$PY" --workdir "$RUN/static_call" "$SBC" > "$RUN/static_call.txt" 2>&1 \
+    && ok call_static_flags_and_writes || { bad call_static_flags_and_writes; grep FAIL "$RUN/static_call.txt"; }
+[[ "$(val LC_RULE_W_SUPPORT_QUANTILE)/$(val LC_RULE_W_MIN_PATIENTS)/$(val LC_RULE_W_ALPHA)/$(val LC_RULE_MIN_METACELLS)/$(val LC_RULE_B_ALPHA)/$(val LC_RULE_B_LOO_ALPHA)/$(val LC_RULE_B_CN_ALPHA)" \
+   == "0.999/5/0.001/100/0.01/0.01/0.01" ]] && ok real_config_holds_the_six_settings || bad real_config_holds_the_six_settings
+[[ "$(val LC_EXPECT_CALLS_W_PAIRS)/$(val LC_EXPECT_CALLS_W_GENES)/$(val LC_EXPECT_CALLS_B_PAIRS)/$(val LC_EXPECT_CALLS_B_GENES)/$(val LC_EXPECT_CALLS_BOTH_PAIRS)/$(val LC_EXPECT_CALLS_EITHER_PAIRS)/$(val LC_EXPECT_CALLS_EITHER_GENES)/$(val LC_EXPECT_CALLS_EITHER_PEAKS)" \
+   == "99/76/1854/359/43/1910/370/1874" ]] && ok real_config_expects_the_calibration_counts || bad real_config_expects_the_calibration_counts
+[[ " $(val LC_SUPPORT_QUANTILES) " == *" $(val LC_RULE_W_SUPPORT_QUANTILE) "* ]] && ok rule_quantile_is_one_the_calibration_computed || bad rule_quantile_is_one_the_calibration_computed
+grep -q -- '--routew-min-patients' <<< "$("$PY" "$SRC/06_link_calls/call_links.py" --help)" && ok call_script_help || bad call_script_help
+"$PY" - "$SRC/06_link_calls/call_links.py" <<'PYEOF' && ok call_script_has_no_default_for_any_rule || bad call_script_has_no_default_for_any_rule
+import re, sys
+src = open(sys.argv[1]).read()
+rules = re.findall(r'add_argument\("(--(?:routew|routeb|min-metacells|patient-share)[^"]*)"([^\n]*)', src)
+assert len(rules) == 8, rules
+assert all("**R" in rest and "default" not in rest for _, rest in rules), rules
+PYEOF
+
+# the calling job's keys: rule values for the fixture, annotation pins, and the calibration table's pin
+CALSHA="$(sha256sum "$OUT/candidates_calibration.tsv.gz" | cut -d' ' -f1)"
+mapfile -t CALL_LINES < "$RUN/calls.env.lines"
+CALL_LINES+=("LC_CALIBRATION_TABLE_SHA256=$CALSHA")
+ZEROEXP=(LC_EXPECT_CALLS_W_PAIRS=0 LC_EXPECT_CALLS_W_GENES=0 LC_EXPECT_CALLS_B_PAIRS=0 LC_EXPECT_CALLS_B_GENES=0
+         LC_EXPECT_CALLS_BOTH_PAIRS=0 LC_EXPECT_CALLS_EITHER_PAIRS=0 LC_EXPECT_CALLS_EITHER_GENES=0 LC_EXPECT_CALLS_EITHER_PEAKS=0)
+refuse_call() {   # refuse_call NAME PATTERN CONFIG_LINES...
+    local name="$1" pat="$2"; shift 2
+    local cfg="$CODE/config/aml.lc.$name.env" rc
+    cp "$B2_ENV" "$cfg"; printf '%s\n' "$@" >> "$cfg"; commit
+    ( cd "$RD" && B2_ENV="$cfg" bash "$SBC" ) > "$RUN/out_$name.txt" 2>&1; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt"; then ok "$name"
+    else bad "$name (exit $rc)"; tail -4 "$RUN/out_$name.txt"; fi
+}
+
+echo "== calling job: refusals before anything is created =="
+( cd "$RD" && bash "$SBC" ) > "$RUN/out_call_open.txt" 2>&1
+grep -q "LC_PATIENT_SHARE_DEFINITION is empty\|LC_R2G_SHA256 is empty\|LC_EREGULON_TABLES is empty\|LC_SPINE is empty" "$RUN/out_call_open.txt" \
+    && ok call_refuses_while_an_OPEN_key_is_empty || bad call_refuses_while_an_OPEN_key_is_empty
+refuse_call call_share_definition_open "LC_PATIENT_SHARE_DEFINITION is empty" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_PATIENT_SHARE_DEFINITION="
+refuse_call call_bad_calibration_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_CALIBRATION_TABLE_SHA256=$ZERO"
+refuse_call call_bad_r2g_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_R2G_SHA256=$ZERO"
+refuse_call call_bad_spine_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_SPINE_SHA256=$ZERO"
+refuse_call call_bad_eregulon_sha "sha256 MISMATCH" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_EREGULON_TABLES=discovery=05_scenicplus_discovery/eRegulon_direct.tsv=$ZERO"
+refuse_call call_eregulon_entry_malformed "is not arm=path=sha256" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_EREGULON_TABLES=05_scenicplus_discovery/eRegulon_direct.tsv"
+refuse_call call_panel_without_pin "LC_PANEL_BED_SHA256 is empty" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_PANEL_BED_SHA256="
+[[ ! -e "$OUTC" ]] && ok call_refusals_created_nothing || bad call_refusals_created_nothing
+
+echo "== calling job: refusals inside the job =="
+refuse_call call_quantile_not_in_calibration "is not one of --support-quantiles" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_RULE_W_SUPPORT_QUANTILE=0.9"
+mv "$OUTC" "$RUN/calls_bad_quantile"
+refuse_call call_wrong_spine_count "elements, expected" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_EXPECT_SPINE_ELEMENTS=99"
+mv "$OUTC" "$RUN/calls_bad_spine"
+# a metacell floor that drops patients changes Route W, so the calibration is no longer reproduced
+refuse_call call_floor_drops_patients "does not reproduce the calibration" "${CALL_LINES[@]}" "${ZEROEXP[@]}" "LC_RULE_MIN_METACELLS=35"
+grep -q "under the floor of 35" "$RUN/out_call_floor_drops_patients.txt" && [[ -s "$OUTC/DIVERGED_candidates_calls.tsv.gz" && ! -e "$OUTC/CALLS_RESULT.txt" ]] \
+    && [[ "$(awk -F'\t' '$1=="patients_counted_for_routeW"{print $2}' "$OUTC/call_counts.tsv")" == 10 ]] \
+    && grep -q "routeW_patients_evaluable.*FAIL" "$OUTC/calibration_reproduced.tsv" \
+    && ok floor_drops_two_patients_and_is_written_down || bad floor_drops_two_patients_and_is_written_down
+mv "$OUTC" "$RUN/calls_floor"
+# wrong expected counts: the table is written as DIVERGED, with no marker and no BED file
+refuse_call call_wrong_expected_counts "does not reproduce the calibration" "${CALL_LINES[@]}" "${ZEROEXP[@]}"
+[[ -s "$OUTC/DIVERGED_candidates_calls.tsv.gz" && ! -e "$OUTC/candidates_calls.tsv.gz" && ! -e "$OUTC/CALLS_RESULT.txt" && ! -e "$OUTC/called_peaks_either.bed" ]] \
+    && grep -q "FAIL" "$OUTC/call_counts.tsv" && ! grep -q "FAIL" "$OUTC/calibration_reproduced.tsv" \
+    && ok diverged_run_leaves_evidence_and_no_result || bad diverged_run_leaves_evidence_and_no_result
+mapfile -t EXP_LINES < <("$PY" "$FX" expect_lines --counts "$OUTC/call_counts.tsv")
+[[ ${#EXP_LINES[@]} -eq 8 ]] && ok eight_expected_counts_read_back || bad eight_expected_counts_read_back
+mv "$OUTC" "$RUN/calls_diverged"
+
+echo "== calling job: the run =="
+CFGC="$CODE/config/aml.lc.calls.env"; cp "$B2_ENV" "$CFGC"; printf '%s\n' "${CALL_LINES[@]}" "${EXP_LINES[@]}" >> "$CFGC"; commit
+( cd "$RD" && B2_ENV="$CFGC" bash "$SBC" ) > "$RUN/out_calls.txt" 2>&1; rc=$?
+[[ $rc -eq 0 ]] && ok calls_exit_0 || { bad "calls_exit_0 (exit $rc)"; tail -15 "$RUN/out_calls.txt"; }
+"$PY" "$FX" check_calls --root "$RUN" > "$RUN/check_calls.txt" 2>&1; crc=$?
+cat "$RUN/check_calls.txt" | sed 's/^/    /'
+[[ $crc -eq 0 ]] && ok calls_output_checks || bad calls_output_checks
+( cd "$CODE" && [[ -z "$(git status --porcelain --untracked-files=all --ignored)" ]] ) && ok calls_job_wrote_nothing_into_the_clone || bad calls_job_wrote_nothing_into_the_clone
+( cd "$RD" && B2_ENV="$CFGC" bash "$SBC" ) > "$RUN/out_calls_again.txt" 2>&1
+grep -q "refusing to overwrite" "$RUN/out_calls_again.txt" && ok calls_output_is_never_overwritten || bad calls_output_is_never_overwritten
+mv "$OUTC" "$RUN/calls_first"
+( cd "$RD" && B2_ENV="$CFGC" bash "$SBC" ) > "$RUN/out_calls2.txt" 2>&1
+same=1
+for F in candidates_calls.tsv.gz call_counts.tsv called_peaks_routeW.bed called_peaks_routeB.bed called_peaks_either.bed panel_report.tsv; do
+    cmp -s <(gzip -cdf "$RUN/calls_first/$F") <(gzip -cdf "$OUTC/$F") || { same=0; echo "differs: $F"; }
+done
+[[ $same -eq 1 ]] && ok calls_rerun_is_identical || bad calls_rerun_is_identical
 
 echo "--- test_link_calls: $N_PASS passed, $N_FAIL failed ---"
 [[ $N_FAIL -eq 0 ]]
