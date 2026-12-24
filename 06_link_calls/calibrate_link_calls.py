@@ -55,6 +55,7 @@ import argparse
 import json
 import sys
 import time
+import types
 from pathlib import Path
 
 import numpy as np
@@ -63,14 +64,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import linkcalls_lib as L  # noqa: E402
 
 T0 = time.time()
+TAG = "calibrate"            # call_links.py sets this to its own name
 
 
 def log(m):
-    print(f"[calibrate +{time.time() - T0:7.0f}s] {m}", flush=True)
+    print(f"[{TAG} +{time.time() - T0:7.0f}s] {m}", flush=True)
 
 
 def die(m):
-    sys.exit(f"ERROR [calibrate]: {m}")
+    sys.exit(f"ERROR [{TAG}]: {m}")
 
 
 def floats(s):
@@ -81,9 +83,8 @@ def ints(s):
     return [int(x) for x in str(s).split()]
 
 
-def get_args():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+def add_shared_args(ap):
+    """The arguments score() and build_candidates() read; call_links.py takes the same ones."""
     R = dict(required=True)
     ap.add_argument("--h5mu", type=Path, **R)
     ap.add_argument("--search-space", type=Path, **R)
@@ -101,19 +102,26 @@ def get_args():
     ap.add_argument("--null-bins", type=int, **R)
     ap.add_argument("--cn-min-bp", type=int, **R)
     ap.add_argument("--cn-max-bp", type=int, **R)
-    ap.add_argument("--syn-pairs", type=int, **R)
-    ap.add_argument("--syn-k", type=ints, **R)
-    ap.add_argument("--syn-shift-sd", type=floats, **R)
     ap.add_argument("--support-quantiles", type=floats, **R)
-    ap.add_argument("--alpha-grid", type=floats, **R)
     ap.add_argument("--null-quantiles", type=floats, **R)
-    ap.add_argument("--null-sample-per-gene", type=int, **R)
     ap.add_argument("--block-rows", type=int, **R)
-    ap.add_argument("--panel-genes", **R, help="space-separated gene names")
     ap.add_argument("--panel-bed", **R, help="BED of pinned control intervals (chrom start end gene), or 'none'")
     for k in ("metacells", "patients", "peaks", "list-genes", "search-space-rows",
               "list-pairs", "list-genes-with-rows", "candidate-pairs", "candidate-peaks"):
         ap.add_argument(f"--expect-{k}", type=int, **R)
+
+
+def get_args():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    R = dict(required=True)
+    add_shared_args(ap)
+    ap.add_argument("--syn-pairs", type=int, **R)
+    ap.add_argument("--syn-k", type=ints, **R)
+    ap.add_argument("--syn-shift-sd", type=floats, **R)
+    ap.add_argument("--alpha-grid", type=floats, **R)
+    ap.add_argument("--null-sample-per-gene", type=int, **R)
+    ap.add_argument("--panel-genes", **R, help="space-separated gene names")
     ap.add_argument("--stop-after-candidates", action="store_true",
                     help="build the candidate set from the annotation, the search space and "
                          "--peaks-from, check the --expect figures, and stop (no object read)")
@@ -284,37 +292,20 @@ def dense(x):
     return x.toarray() if hasattr(x, "toarray") else np.asarray(x)
 
 
-# ----------------------------------------------------------------------------- main
-def main():
-    a = get_args()
+# ----------------------------------------------------------------------------- scoring (shared with call_links.py)
+def score(a, out, rng, kq, nq, after_route_w=None, min_metacells=0):
+    """Read the paired object and compute every statistic of both routes for the candidate
+    pairs and for the null pool. Shared by the calibration job and by call_links.py, so that
+    the calls are computed by the code the cutoffs were set from. It applies no cutoff.
+
+    rng is drawn from in a fixed order: the patient index, then the null pool. Anything the
+    caller draws afterwards comes later in the same stream.
+    after_route_w(namespace), if given, runs while the per-patient null matrix is still held.
+    min_metacells: a patient with fewer metacells gets no Route W value (NaN for every pair
+    and every null peak, so it is neither evaluable nor supporting). 0 = every patient counts.
+    Route B is not affected by it. Returns a namespace of the arrays computed here.
+    """
     import pandas as pd
-    out = a.out_dir
-    if not out.is_dir():
-        die(f"--out-dir must exist: {out}")
-    for p in (a.search_space, a.gene_list, a.gtf):
-        if not p.is_file():
-            die(f"missing input: {p}")
-    kq = sorted(a.support_quantiles)
-    alphas = sorted(a.alpha_grid, reverse=True)
-    nq = sorted(a.null_quantiles)
-    if not all(0 < q < 1 for q in kq + alphas + nq):
-        die("quantiles and alphas must lie strictly between 0 and 1")
-    if a.null_pool_size % (2 * a.null_bins):
-        die("--null-pool-size must be a multiple of 2 x --null-bins (equal bins, two equal halves)")
-    rng = np.random.default_rng(a.seed)
-
-    if a.stop_after_candidates:
-        if a.peaks_from is None:
-            die("--stop-after-candidates needs --peaks-from")
-        if a.rna_var_from is None:
-            die("--stop-after-candidates needs --rna-var-from")
-        peaks = [x for x in a.peaks_from.read_text().split("\n") if x]
-        rv = pd.read_csv(a.rna_var_from, sep="\t", usecols=["name", "gene_id"], dtype=str)
-        C = build_candidates(a, peaks, rv.name.to_numpy(), rv.gene_id.to_numpy())
-        C["gtab"].to_csv(out / "genes.tsv", sep="\t", index=False)
-        log("stopped after candidates, as asked (no object read)")
-        return
-
     for p in (a.h5mu, a.composition):
         if not p.is_file():
             die(f"missing input: {p}")
@@ -488,6 +479,9 @@ def main():
     qrows = []
     for p in range(NP):
         rows = np.flatnonzero(pcode == p)
+        if len(rows) < min_metacells:
+            log(f"  patient {plabel[p]}: {len(rows)} metacells, under the floor of {min_metacells}; no Route W value")
+            continue
         Zg = L.rank_z(G[rows])
         Zp = L.rank_z(P[rows])
         Zc = L.rank_z(np.where(np.isnan(Cov[rows]), 0.0, Cov[rows]))
@@ -546,40 +540,9 @@ def main():
     pW_mean_c, pW_mean_t = null_positions(c_mean, n_mean)
     test_valid = other[:, is_test] & np.isfinite(n_med[:, is_test])
 
-    log("Route W grid")
-    grid = []
-    for sname, c_stat, pc_, pt_ in (("median", c_med, pW_med_c, pW_med_t), ("mean", c_mean, pW_mean_c, pW_mean_t)):
-        for al in [None] + alphas:
-            ok_c = np.isfinite(pc_) if al is None else (pc_ <= al)
-            ok_t = test_valid if al is None else (test_valid & (pt_ <= al))
-            for j, q in enumerate(kq):
-                Kt = n_K[j][:, is_test]
-                for k in range(0, NP + 1):
-                    grid.append({"summary": sname, "alpha_summary_vs_gene_null": "none" if al is None else al,
-                                 "support_quantile": q, "min_supporting_patients": k,
-                                 "held_out_null_pairs": int(test_valid.sum()),
-                                 "held_out_null_call_rate": float((ok_t & (Kt >= k)).sum() / test_valid.sum()),
-                                 "candidate_pairs_meeting": int((ok_c & (c_K[:, j] >= k)).sum()),
-                                 "candidate_pairs_meeting_positive": int((ok_c & (c_K[:, j] >= k) & (c_stat > 0)).sum())})
-    pd.DataFrame(grid).to_csv(out / "grid_routeW.tsv", sep="\t", index=False)
-
-    # a per-gene sample of held-out null pairs with every patient's value, so another
-    # summary statistic can be tried without a second job
     tcols = np.flatnonzero(is_test)
-    sg, sp_, sv = [], [], []
-    for gi in range(NG):
-        okc = tcols[other[gi, tcols]]
-        pick = rng.choice(okc, min(a.null_sample_per_gene, len(okc)), replace=False)
-        sg.append(np.full(len(pick), gi))
-        sp_.append(pick)
-        sv.append(Wn[:, gi, pick].T)
-    np.savez_compressed(out / "null_held_out_sample_routeW_per_patient.npz",
-                        gene=genes[np.concatenate(sg)].astype(str), null_pool_row=np.concatenate(sp_),
-                        rho=np.concatenate(sv).astype(np.float32), patient_index=plabel.astype(str), n_metacells=n_per)
-    np.savez_compressed(out / "candidates_routeW_per_patient.npz",
-                        gene=cand.Gene.to_numpy().astype(str), peak=cand.Name.to_numpy().astype(str),
-                        rho=Wc, partial_rho=Wc_part, patient_index=plabel.astype(str), n_metacells=n_per,
-                        support_quantiles=np.array(kq), support_threshold=thr.astype(np.float32), genes=genes.astype(str))
+    if after_route_w is not None:
+        after_route_w(types.SimpleNamespace(**locals()))
     del Wn, n_K
 
     # ------------------------------------------------------------------ Route B
@@ -629,6 +592,89 @@ def main():
         pcn_c[m] = L.upper_tail_p(b_c[m], cn)
         pcn_t[gi] = L.upper_tail_p(Bn[gi, is_test], cn)
     testB_valid = other[:, is_test] & np.isfinite(Bn[:, is_test])
+    return types.SimpleNamespace(**{k_: v_ for k_, v_ in locals().items() if k_ not in ("Wn", "n_K")})
+
+
+def write_routeW_grid(S, a, out, rng, alphas, kq):
+    """Calibration only: the Route W grid, a per-gene sample of held-out null pairs and the
+    per-patient values of every candidate pair. Draws from rng (after the null pool)."""
+    import pandas as pd
+    NP, NG, other, is_test, tcols, test_valid, pW_med_c, pW_med_t, pW_mean_c = S.NP, S.NG, S.other, S.is_test, S.tcols, S.test_valid, S.pW_med_c, S.pW_med_t, S.pW_mean_c
+    pW_mean_t, c_med, c_mean, c_K, n_K, Wn, Wc, Wc_part, thr = S.pW_mean_t, S.c_med, S.c_mean, S.c_K, S.n_K, S.Wn, S.Wc, S.Wc_part, S.thr
+    genes, plabel, n_per, cand = S.genes, S.plabel, S.n_per, S.cand
+    log("Route W grid")
+    grid = []
+    for sname, c_stat, pc_, pt_ in (("median", c_med, pW_med_c, pW_med_t), ("mean", c_mean, pW_mean_c, pW_mean_t)):
+        for al in [None] + alphas:
+            ok_c = np.isfinite(pc_) if al is None else (pc_ <= al)
+            ok_t = test_valid if al is None else (test_valid & (pt_ <= al))
+            for j, q in enumerate(kq):
+                Kt = n_K[j][:, is_test]
+                for k in range(0, NP + 1):
+                    grid.append({"summary": sname, "alpha_summary_vs_gene_null": "none" if al is None else al,
+                                 "support_quantile": q, "min_supporting_patients": k,
+                                 "held_out_null_pairs": int(test_valid.sum()),
+                                 "held_out_null_call_rate": float((ok_t & (Kt >= k)).sum() / test_valid.sum()),
+                                 "candidate_pairs_meeting": int((ok_c & (c_K[:, j] >= k)).sum()),
+                                 "candidate_pairs_meeting_positive": int((ok_c & (c_K[:, j] >= k) & (c_stat > 0)).sum())})
+    pd.DataFrame(grid).to_csv(out / "grid_routeW.tsv", sep="\t", index=False)
+
+    # a per-gene sample of held-out null pairs with every patient's value, so another
+    # summary statistic can be tried without a second job
+    sg, sp_, sv = [], [], []
+    for gi in range(NG):
+        okc = tcols[other[gi, tcols]]
+        pick = rng.choice(okc, min(a.null_sample_per_gene, len(okc)), replace=False)
+        sg.append(np.full(len(pick), gi))
+        sp_.append(pick)
+        sv.append(Wn[:, gi, pick].T)
+    np.savez_compressed(out / "null_held_out_sample_routeW_per_patient.npz",
+                        gene=genes[np.concatenate(sg)].astype(str), null_pool_row=np.concatenate(sp_),
+                        rho=np.concatenate(sv).astype(np.float32), patient_index=plabel.astype(str), n_metacells=n_per)
+    np.savez_compressed(out / "candidates_routeW_per_patient.npz",
+                        gene=cand.Gene.to_numpy().astype(str), peak=cand.Name.to_numpy().astype(str),
+                        rho=Wc, partial_rho=Wc_part, patient_index=plabel.astype(str), n_metacells=n_per,
+                        support_quantiles=np.array(kq), support_threshold=thr.astype(np.float32), genes=genes.astype(str))
+
+
+# ----------------------------------------------------------------------------- main
+def main():
+    a = get_args()
+    import pandas as pd
+    out = a.out_dir
+    if not out.is_dir():
+        die(f"--out-dir must exist: {out}")
+    for p in (a.search_space, a.gene_list, a.gtf):
+        if not p.is_file():
+            die(f"missing input: {p}")
+    kq = sorted(a.support_quantiles)
+    alphas = sorted(a.alpha_grid, reverse=True)
+    nq = sorted(a.null_quantiles)
+    if not all(0 < q < 1 for q in kq + alphas + nq):
+        die("quantiles and alphas must lie strictly between 0 and 1")
+    if a.null_pool_size % (2 * a.null_bins):
+        die("--null-pool-size must be a multiple of 2 x --null-bins (equal bins, two equal halves)")
+    rng = np.random.default_rng(a.seed)
+
+    if a.stop_after_candidates:
+        if a.peaks_from is None:
+            die("--stop-after-candidates needs --peaks-from")
+        if a.rna_var_from is None:
+            die("--stop-after-candidates needs --rna-var-from")
+        peaks = [x for x in a.peaks_from.read_text().split("\n") if x]
+        rv = pd.read_csv(a.rna_var_from, sep="\t", usecols=["name", "gene_id"], dtype=str)
+        C = build_candidates(a, peaks, rv.name.to_numpy(), rv.gene_id.to_numpy())
+        C["gtab"].to_csv(out / "genes.tsv", sep="\t", index=False)
+        log("stopped after candidates, as asked (no object read)")
+        return
+
+    S = score(a, out, rng, kq, nq, after_route_w=lambda W: write_routeW_grid(W, a, out, rng, alphas, kq))
+    C, cand, genes, NG, NC, NP, n_mc, cand_g = S.C, S.cand, S.genes, S.NG, S.NC, S.NP, S.n_mc, S.cand_g
+    cand_peaks, null_cols, NN, keep, has_cov, worst, is_ref = S.cand_peaks, S.null_cols, S.NN, S.keep, S.has_cov, S.worst, S.is_ref
+    tcols, G, Gbar, Pbar_all, sd_null, n_med, n_mean, pW_med_c = S.tcols, S.G, S.Gbar, S.Pbar_all, S.sd_null, S.n_med, S.n_mean, S.pW_med_c
+    pW_med_t, pW_mean_c, c_med, c_mean, c_neval, c_npos, c_K, cp_med = S.pW_med_t, S.pW_mean_c, S.c_med, S.c_mean, S.c_neval, S.c_npos, S.c_K, S.cp_med
+    Bn, b_c, b_part, pB_c, pB_t, loo_c, pBloo_c, pBloo_t = S.Bn, S.b_c, S.b_part, S.pB_c, S.pB_t, S.loo_c, S.pBloo_c, S.pBloo_t
+    pcn_c, pcn_t, cn_q, cn_n, cn_null_sorted, testB_valid = S.pcn_c, S.pcn_t, S.cn_q, S.cn_n, S.cn_null_sorted, S.testB_valid
     gridB = []
     for al in alphas:
         for loo in (0, 1):
