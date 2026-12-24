@@ -11,7 +11,10 @@ WHAT IS FIXED BY THE SPECIFICATION (section 7)
                   over all peaks); a patient average is the mean of the scaled values
                   over that patient's metacells
   candidates      search-space pairs of the self-renewal genes whose peak is outside
-                  every protein-coding TSS zone (linkcalls_lib.py)
+                  every protein-coding TSS zone (linkcalls_lib.py). A list gene is
+                  matched to the object by ENSEMBL GENE ID (version stripped), never by
+                  symbol: the list, the GTF and the object can each carry a different
+                  symbol for one gene (Ted, 2026-12-24)
   cross-chrom null  --null-pool-size peaks, fixed seed, outside protein-coding TSS
                   zones, matched to the candidate peaks' mean accessibility by decile;
                   each gene uses those on other chromosomes
@@ -117,6 +120,9 @@ def get_args():
     ap.add_argument("--peaks-from", type=Path, default=None,
                     help="with --stop-after-candidates only: a text file of peak names standing "
                          "in for the object's ATAC var_names")
+    ap.add_argument("--rna-var-from", type=Path, default=None,
+                    help="with --stop-after-candidates only: TSV (name, gene_id) standing in for "
+                         "the object's RNA var_names and var gene_id")
     return ap.parse_args()
 
 
@@ -135,7 +141,29 @@ def build_candidates(a, peak_names, rna_names, rna_gene_ids):
     ss = pd.read_csv(a.search_space, sep="\t", usecols=["Name", "Gene", "Distance"], dtype=str)
     if ss.duplicated(["Name", "Gene"]).any():
         die("search space has duplicate (Name, Gene) rows")
-    d = ss[ss.Gene.isin(set(gl.gene_name))].reset_index(drop=True)
+    # list gene -> object name, by Ensembl gene id
+    rna_names = np.asarray(rna_names, dtype=object)
+    gidx = {n: i for i, n in enumerate(rna_names)}
+    if len(gidx) != len(rna_names):
+        die("RNA var_names are not unique")
+    if rna_gene_ids is None:
+        die("the object's RNA var has no gene_id column; list genes are matched by Ensembl id and nothing else")
+    obj_id = np.array([L.strip_version(x) for x in rna_gene_ids], dtype=object)
+    id2name = dict(zip(obj_id, rna_names))
+    if len(id2name) != len(obj_id):
+        die("the object's RNA gene_id values are not unique")
+    name2id = dict(zip(rna_names, obj_id))
+    gl["id"] = [L.strip_version(x) for x in gl.gene_id]
+    if gl.id.duplicated().any():
+        die("gene list repeats an Ensembl gene id once versions are stripped")
+    gl["object_name"] = [id2name.get(i, "") for i in gl.id]
+    clash = [f"{n} (list {i}, object {name2id[n]})" for n, i, o in zip(gl.gene_name, gl.id, gl.object_name)
+             if n in name2id and name2id[n] != i]
+    if clash:
+        die("a list symbol names a DIFFERENT gene in the object: " + "; ".join(clash))
+    list_symbol = dict(zip(gl.object_name[gl.object_name != ""], gl.gene_name[gl.object_name != ""]))
+    d = ss[ss.Gene.isin(set(list_symbol))].reset_index(drop=True)
+    d["list_symbol"] = d.Gene.map(list_symbol)
     c, s, e = L.parse_regions(d.Name.to_numpy())
     d["chrom"], d["start"], d["end"] = c, s, e
     d["pc_zone"] = L.in_zone(c, s, e, tss["pc"])
@@ -182,44 +210,30 @@ def build_candidates(a, peak_names, rna_names, rna_gene_ids):
     peak_pc = L.in_zone(pc_, ps_, pe_, tss["pc"])
     peak_centre = (ps_ + pe_) // 2
 
-    # --- gene mapping: list (GENCODE v47) -> object (gene_name_v44), stated per gene -----
-    rna_names = np.asarray(rna_names, dtype=object)
-    gidx = {n: i for i, n in enumerate(rna_names)}
-    if len(gidx) != len(rna_names):
-        die("RNA var_names are not unique")
-    obj_id = None if rna_gene_ids is None else np.array([L.strip_version(x) for x in rna_gene_ids], dtype=object)
-    id2name = {} if obj_id is None else {i: n for i, n in zip(obj_id, rna_names)}
+    # --- gene mapping, stated per list gene -----------------------------------------
     n_ss = d.groupby("Gene").size()
     n_c = cand.groupby("Gene").size()
     gm = []
-    for gid, gn in zip(gl.gene_id, gl.gene_name):
-        sv = L.strip_version(gid)
+    for gid, gn, on in zip(gl.gene_id, gl.gene_name, gl.object_name):
         can = tss["canonical"].get(gid)
-        in_obj = gn in gidx
-        oid = "" if (obj_id is None or not in_obj) else obj_id[gidx[gn]]
-        gm.append({"gene_id_v47": gid, "gene_name_v47": gn, "name_in_object": in_obj,
-                   "object_gene_id": oid,
-                   "id_agrees": "" if (obj_id is None or not in_obj) else (oid == sv),
-                   "object_name_for_this_id": id2name.get(sv, ""),
+        gm.append({"gene_id_v47": gid, "list_symbol": gn, "object_name": on,
+                   "id_in_object": on != "", "symbol_agrees": "" if on == "" else (on == gn),
                    "canonical_tss_chrom": "" if can is None else can[0],
                    "canonical_tss0": "" if can is None else can[1],
                    "gtf_name_for_this_id": "" if can is None else can[2],
-                   "search_space_rows": int(n_ss.get(gn, 0)), "candidate_pairs": int(n_c.get(gn, 0))})
+                   "search_space_rows": int(n_ss.get(on, 0)), "candidate_pairs": int(n_c.get(on, 0))})
     gm = pd.DataFrame(gm)
     gm["used"] = gm.candidate_pairs > 0
     gm.to_csv(a.out_dir / "gene_mapping.tsv", sep="\t", index=False)
     used = gm[gm.used].reset_index(drop=True)
-    if not used.name_in_object.all():
-        die("a gene with candidate pairs is not in the object's RNA var_names: "
-            + ", ".join(used.gene_name_v47[~used.name_in_object]))
     if (used.canonical_tss_chrom == "").any():
         die("no Ensembl_canonical transcript in the GTF for: "
-            + ", ".join(used.gene_name_v47[used.canonical_tss_chrom == ""]))
-    n_dis = int((used.id_agrees == False).sum())  # noqa: E712
-    log(f"gene mapping: {len(used)} genes used; {int((~gm.used).sum())} list genes without candidate pairs; "
-        f"object gene_id {'absent' if obj_id is None else f'disagrees with v47 for {n_dis}'} (gene_mapping.tsv)")
+            + ", ".join(used.list_symbol[used.canonical_tss_chrom == ""]))
+    log(f"gene mapping by Ensembl id: {len(used)} genes used; {int((~gm.id_in_object).sum())} list genes not in the "
+        f"object; {int((gm.id_in_object & ~gm.used).sum())} in the object without candidate pairs; "
+        f"{int((used.symbol_agrees == False).sum())} used under a different symbol (gene_mapping.tsv)")  # noqa: E712
 
-    genes = used.gene_name_v47.to_numpy()
+    genes = used.object_name.to_numpy()
     g_of = {g: i for i, g in enumerate(genes)}
     g_chrom = used.canonical_tss_chrom.to_numpy()
     g_tss = used.canonical_tss0.to_numpy().astype(np.int64)
@@ -240,8 +254,8 @@ def build_candidates(a, peak_names, rna_names, rna_gene_ids):
         cov_cols.append(k[(ps_[k] - L.FLANK <= t) & (t <= pe_[k] + L.FLANK - 1)])
         dist = np.abs(peak_centre[k] - t)
         cn_cols.append(k[(dist >= a.cn_min_bp) & (dist <= a.cn_max_bp) & ~peak_pc[k]])
-    gtab = used[["gene_id_v47", "gene_name_v47", "canonical_tss_chrom", "canonical_tss0",
-                 "candidate_pairs", "id_agrees"]].copy()
+    gtab = used[["gene_id_v47", "object_name", "list_symbol", "canonical_tss_chrom", "canonical_tss0",
+                 "candidate_pairs"]].copy()
     gtab["n_promoter_peaks"] = [len(x) for x in cov_cols]
     gtab["n_copy_number_null_peaks"] = [len(x) for x in cn_cols]
     return dict(cand=cand, genes=genes, g_chrom=g_chrom, g_tss=g_tss, gtab=gtab,
@@ -292,9 +306,11 @@ def main():
     if a.stop_after_candidates:
         if a.peaks_from is None:
             die("--stop-after-candidates needs --peaks-from")
+        if a.rna_var_from is None:
+            die("--stop-after-candidates needs --rna-var-from")
         peaks = [x for x in a.peaks_from.read_text().split("\n") if x]
-        gl = pd.read_csv(a.gene_list, sep="\t", usecols=["gene_name"], dtype=str)
-        C = build_candidates(a, peaks, gl.gene_name.to_numpy(), None)
+        rv = pd.read_csv(a.rna_var_from, sep="\t", usecols=["name", "gene_id"], dtype=str)
+        C = build_candidates(a, peaks, rv.name.to_numpy(), rv.gene_id.to_numpy())
         C["gtab"].to_csv(out / "genes.tsv", sep="\t", index=False)
         log("stopped after candidates, as asked (no object read)")
         return
@@ -682,7 +698,7 @@ def main():
     pd.DataFrame(syn_sum).to_csv(out / "synthetic_recovery.tsv", sep="\t", index=False)
 
     # ------------------------------------------------------------------ candidate table
-    T = pd.DataFrame({"gene": cand.Gene, "peak": cand.Name, "chrom": cand.chrom, "start": cand.start,
+    T = pd.DataFrame({"gene": cand.Gene, "list_symbol": cand.list_symbol, "peak": cand.Name, "chrom": cand.chrom, "start": cand.start,
                       "end": cand.end, "search_space_distance": cand.Distance,
                       "noncoding_tss_flag": cand.noncoding_tss_flag, "noncoding_tss_genes": cand.noncoding_tss_genes,
                       "routeW_patients_evaluable": c_neval, "routeW_patients_positive": c_npos,
@@ -714,7 +730,7 @@ def main():
 
     # ------------------------------------------------------------------ five-locus panel
     pg = a.panel_genes.split()
-    panel = T[T.gene.isin(pg)].copy()
+    panel = T[T.gene.isin(pg) | T.list_symbol.isin(pg)].copy()
     panel["in_pinned_interval"] = ""
     if a.panel_bed != "none":
         bed = pd.read_csv(a.panel_bed, sep="\t", header=None, names=["chrom", "start", "end", "gene"], comment="#")
@@ -723,7 +739,7 @@ def main():
             hit |= ((panel.gene == r.gene) & (panel.chrom == r.chrom) & (panel.start < r.end) & (panel.end > r.start)).to_numpy()
         panel["in_pinned_interval"] = hit
     panel.to_csv(out / "panel_gene_pairs.tsv", sep="\t", index=False, float_format="%.5f")
-    panel_missing = [g for g in pg if g not in set(genes)]
+    panel_missing = [g for g in pg if g not in set(genes) and g not in set(cand.list_symbol)]
 
     res = {"marker": "LINK CALL CALIBRATION REPORTED", "calls_made": 0, "cutoffs_applied": 0,
            "metacells": int(n_mc), "patients": int(NP), "genes_used": int(NG), "candidate_pairs": int(NC),

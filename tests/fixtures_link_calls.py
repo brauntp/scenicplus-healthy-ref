@@ -14,8 +14,9 @@ Driven by tests/test_link_calls.sh, always inside a FRESH run directory.
 
 FIXTURE DESIGN (seeded; 12 patients, K = 5 cells per metacell)
   4 chromosomes of 2 Mb, a 500 bp peak every 2 kb (4,000 peaks). 16 list genes, 14 with
-  search-space rows (+/-100 kb), one without rows, one whose list name is not the
-  object's name. Protein-coding and lncRNA TSSs give all three peak classes.
+  search-space rows (+/-100 kb) under the list's own symbol, one more whose list symbol
+  is not the object's name (matched by Ensembl id all the same), and one whose id is
+  not in the object. Protein-coding and lncRNA TSSs give all three peak classes.
   Planted pairs, all distal and outside every TSS zone:
     W   LG01 x its peak  -- co-vary WITHIN every patient, no patient-level shift
     B   LG02 x its peak  -- share a patient-level factor, flat within each patient
@@ -67,7 +68,7 @@ def design():
         c = CHROMS[i % 3]                                   # chr1-chr3; chr4 has no list gene
         lg.append((f"ENSG{9000 + i:011d}.{i % 4 + 1}", f"LG{i + 1:02d}", f"LG{i + 1:02d}", c,
                    300_250 + 110_000 * (i // 3), "+" if i % 2 == 0 else "-"))
-    lg.append(("ENSG00000009014.2", "LG15", "LG15", "chr4", -1, "+"))          # no search-space rows
+    lg.append(("ENSG00000009014.2", "LG15", "LG15", "chr4", -1, "+"))          # id not in the object
     lg.append(("ENSG00000009015.1", "LGALIAS", "LG16", "chr2", 1_500_250, "+"))  # list name != object name
     # other protein-coding genes and lncRNAs (each one TSS), placed off the list genes' TSSs
     other = []
@@ -154,7 +155,7 @@ def make(root: Path, code: Path) -> None:
     glp = root / "gene_list.tsv"
     pd.DataFrame({"gene_id": [x[0] for x in lg], "gene_name": [x[1] for x in lg],
                   "other_column": "x"}).to_csv(glp, sep="\t", index=False)
-    list_names = {x[1] for x in lg}
+    list_names = {x[2] for x in lg if x[4] >= 0}                # OBJECT names of the ids in the object
     d = ss[ss.Gene.isin(list_names)]
     pidx = {n: i for i, n in enumerate(pname)}
     d_pc = pc[[pidx[n] for n in d.Name]]
@@ -176,8 +177,9 @@ def make(root: Path, code: Path) -> None:
     pat = np.concatenate([[p] * n for p, n in PATIENTS.items()])
     n_mc = len(pat)
     names = np.concatenate([[f"{p}_mc{i}" for i in range(n)] for p, n in PATIENTS.items()])
-    gnames = [x[2] for x in lg] + [x[1] for x in other]
-    gids = [x[0] for x in lg] + [x[0] for x in other]
+    inobj = [x for x in lg if x[4] >= 0]
+    gnames = [x[2] for x in inobj] + [x[1] for x in other]
+    gids = [x[0].split(".")[0] for x in inobj] + [x[0] for x in other]   # the object's ids carry no version
     NGn, NPk = len(gnames), len(peaks)
     lam_g = rng.uniform(4, 30, NGn)[None, :] * rng.uniform(0.7, 1.4, (n_mc, 1))
     lam_p = rng.uniform(0.6, 6, NPk)[None, :] * rng.uniform(0.7, 1.4, (n_mc, 1))
@@ -332,12 +334,13 @@ def check(root: Path) -> None:
     kcol = "routeW_patients_above_own_null_q0.95"
     C.ok(W.routeW_median_rho > 0.3 and W[kcol] == NP and W.routeW_patients_positive == NP,
          f"W pair: within every patient (median rho {W.routeW_median_rho:.2f}, {int(W[kcol])} of {NP} patients)")
-    nref = pd.read_csv(out / "genes.tsv", sep="\t").set_index("gene_name_v47").routeW_median_n_reference
+    nref = pd.read_csv(out / "genes.tsv", sep="\t").set_index("object_name").routeW_median_n_reference
     C.ok(abs(W.routeW_median_null_position - 1 / (1 + nref[D["W"][0]])) < 1e-5,
          "W pair: above every reference null pair of its gene (position 1 / (1 + n))")
     C.ok(B.routeB_rho > 0.9 and B.routeB_null_position == T.routeB_null_position.min(),
          f"B pair: Route B finds it (rho {B.routeB_rho:.2f}, position {B.routeB_null_position:.4f})")
-    C.ok(abs(B.routeW_median_rho) < 0.15 and B[kcol] <= 2, "B pair: flat within patients, Route W does not find it")
+    C.ok(abs(B.routeW_median_rho) < 0.15 and B["routeW_patients_above_own_null_q0.99"] <= 2,
+         "B pair: flat within patients, Route W does not find it")
     k99 = "routeW_patients_above_own_null_q0.99"
     C.ok(1 <= ONE[k99] <= 2 and abs(ONE.routeW_median_rho) < 0.15 and ONE.routeW_patients_evaluable == NP,
          f"ONE pair: a one-patient link has {int(ONE[k99])} supporting patient(s) at 0.99 and no median")
@@ -369,7 +372,7 @@ def check(root: Path) -> None:
     loo = min(spearmanr(np.delete(mg, j), np.delete(mp, j))[0] for j in range(NP))
     C.ok(abs(loo - B.routeB_weakest_leave_one_out_rho) < 2e-5, "B pair: weakest leave-one-out equals scipy")
     # promoter-controlled correlation, recomputed for the W pair in one patient
-    gm = pd.read_csv(out / "gene_mapping.tsv", sep="\t").set_index("gene_name_v47")
+    gm = pd.read_csv(out / "gene_mapping.tsv", sep="\t").set_index("list_symbol")
     t0, ch = int(gm.canonical_tss0[D["W"][0]]), gm.canonical_tss_chrom[D["W"][0]]
     pc_, ps_, pe_ = L.parse_regions(Am.var_names.to_numpy())
     cov = Xa[:, (pc_ == ch) & (ps_ - 2500 <= t0) & (t0 <= pe_ + 2499)].sum(1)
@@ -379,10 +382,15 @@ def check(root: Path) -> None:
          "W pair: promoter-controlled rho equals the partial Spearman by hand")
 
     # --- gene mapping -------------------------------------------------------------
-    C.ok(not gm.name_in_object["LGALIAS"] and gm.object_name_for_this_id["LGALIAS"] == "LG16" and not gm.used["LGALIAS"],
-         "a list name absent from the object is reported with the object's name for its id, and not used")
-    C.ok(gm.search_space_rows["LG15"] == 0 and not gm.used["LG15"], "a list gene without rows is reported, not used")
-    C.ok(gm.id_agrees[gm.used].astype(str).eq("True").all(), "used genes: object gene_id agrees with the list")
+    C.ok(gm.object_name["LGALIAS"] == "LG16" and gm.used["LGALIAS"] and str(gm.symbol_agrees["LGALIAS"]) == "False"
+         and gm.candidate_pairs["LGALIAS"] > 0,
+         "a list symbol that is not the object's name is matched by Ensembl id and used")
+    al = T[T.gene == "LG16"]
+    C.ok(len(al) == gm.candidate_pairs["LGALIAS"] and (al.list_symbol == "LGALIAS").all() and "LGALIAS" not in set(T.gene),
+         "its rows carry the object's name and the list's symbol side by side")
+    C.ok(not gm.id_in_object["LG15"] and not gm.used["LG15"] and gm.search_space_rows["LG15"] == 0,
+         "a list gene whose id is not in the object is reported, not used")
+    C.ok(int(gm.used.sum()) == 15 and (gm.symbol_agrees[gm.used].astype(str) == "True").sum() == 14, "15 genes used, 14 under the list's own symbol")
 
     # --- null pool, grids, synthetic ---------------------------------------------
     npool = pd.read_csv(out / "null_pool.tsv.gz", sep="\t")
