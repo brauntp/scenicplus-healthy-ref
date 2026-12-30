@@ -26,6 +26,7 @@ import numpy as np
 FLANK = 2500
 _GID = re.compile(r'gene_id "([^"]+)"')
 _GNAME = re.compile(r'gene_name "([^"]+)"')
+_HGNC = re.compile(r'hgnc_id "([^"]+)"')
 _REGION = re.compile(r"^(chr[^:]+):(\d+)-(\d+)$")
 
 
@@ -45,10 +46,12 @@ def read_tss(gtf_path):
       nc      : {chrom: (sorted tss0 array, gene_name array)}  non-protein-coding TSSs
       canonical : {gene_id: (chrom, tss0, gene_name, gene_type)} from the transcript
                   tagged Ensembl_canonical (exactly one per gene, asserted)
+      hgnc      : {gene_id: hgnc_id on that transcript line, '' when it has none}
     """
     any_, pc = collections.defaultdict(set), collections.defaultdict(set)
     nc = collections.defaultdict(set)
     canonical = {}
+    hgnc = {}
     opener = gzip.open if str(gtf_path).endswith(".gz") else open
     with opener(gtf_path, "rt") as f:
         for line in f:
@@ -70,9 +73,11 @@ def read_tss(gtf_path):
                     raise SystemExit(f"ERROR: two Ensembl_canonical transcripts for {gid}")
                 canonical[gid] = (p[0], t, _GNAME.search(p[8]).group(1),
                                   "protein_coding" if is_pc else "other")
+                h = _HGNC.search(p[8])
+                hgnc[gid] = h.group(1) if h else ""
     out = {"any": {c: np.array(sorted(v), dtype=np.int64) for c, v in any_.items()},
            "pc": {c: np.array(sorted(v), dtype=np.int64) for c, v in pc.items()},
-           "nc": {}, "canonical": canonical}
+           "nc": {}, "canonical": canonical, "hgnc": hgnc}
     for c, v in nc.items():
         s = sorted(v)
         out["nc"][c] = (np.array([x[0] for x in s], dtype=np.int64),
@@ -181,3 +186,18 @@ def nanmedian_mean(X, axis):
 
 def strip_version(x):
     return str(x).split(".", 1)[0]
+
+
+def unversioned_index(canonical):
+    """{gene id without its version: the GTF's gene id}, the _PAR_Y records left out
+    (the reading approved for run_arm.py --gene-list-ids, Ted 2026-12-29 12:21).
+    Two records under one unversioned id stop."""
+    idx = {}
+    for gid in canonical:
+        if str(gid).endswith("_PAR_Y"):
+            continue
+        s = strip_version(gid)
+        if s in idx:
+            raise SystemExit(f"ERROR: two GTF genes share the unversioned id {s}: {idx[s]} and {gid}")
+        idx[s] = gid
+    return idx

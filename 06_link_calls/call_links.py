@@ -90,6 +90,9 @@ def get_args():
     ap.add_argument("--eregulon", action="append", **R, metavar="ARM=TABLE",
                     help="eRegulon table (Region, Gene, TF, eRegulon_name) and the label of its database arm")
     ap.add_argument("--spine", type=Path, **R, help="spine.tsv (element_id, chrom, start, end, n_patients)")
+    ap.add_argument("--reference-calls-table", type=Path, default=None,
+                    help="candidates_calls.tsv.gz of an earlier run: every gene in both tables must have the "
+                         "same pairs, statistics and calls (a gate; ruling 17, Ted 2026-12-30)")
     for k in ("spine-elements", "w-pairs", "w-genes", "b-pairs", "b-genes", "both-pairs",
               "either-pairs", "either-genes", "either-peaks"):
         ap.add_argument(f"--expect-{'calls-' if k != 'spine-elements' else ''}{k}", type=int, **R)
@@ -331,6 +334,36 @@ def main():
                 miss.append(f"{c_}: {int(badm.sum()):,} rows differ")
     pd.DataFrame(rep).to_csv(out / "calibration_reproduced.tsv", sep="\t", index=False)
 
+    # ------------------------------------------------------------------ gate 2b: genes shared with a reference run
+    if a.reference_calls_table is not None:
+        rcols = dict(CAL_COLUMNS)
+        rcols.update({"routeW_patients_supporting": "int", "routeW_call": "bool", "routeB_call": "bool"})
+        # a call rests on a tie where a cutoff lies inside the tie band of one of its clauses
+        bands = CAL.tie_bands(S)
+
+        def at_tie(col, alpha):
+            lo, hi = bands[col]
+            with np.errstate(invalid="ignore"):
+                return (lo <= alpha) & (alpha < hi)
+        tie_w = at_tie("routeW_median_null_position", a.routew_alpha)
+        tie_b = (at_tie("routeB_null_position", a.routeb_alpha)
+                 | at_tie("routeB_leave_one_out_null_position", a.routeb_loo_alpha)
+                 | at_tie("routeB_copy_number_window_position", a.routeb_cn_alpha))
+        # only where the other clauses of the route hold can the tie decide the call
+        tie_w &= (k_support >= a.routew_min_patients) & (S.c_med > 0)
+        tie_b &= S.b_c > 0
+        td = T.loc[tie_w | tie_b, ["gene", "list_symbol", "peak", "route", "routeW_call", "routeB_call",
+                                   "routeW_median_null_position", "routeB_null_position",
+                                   "routeB_leave_one_out_null_position", "routeB_copy_number_window_position"]].copy()
+        td.insert(4, "routeW_cutoff_inside_a_tie_band", tie_w[tie_w | tie_b])
+        td.insert(5, "routeB_cutoff_inside_a_tie_band", tie_b[tie_w | tie_b])
+        for c_ in CAL.TIE_COLUMNS:
+            td[c_ + "_band_low"] = bands[c_][0][tie_w | tie_b]
+            td[c_ + "_band_high"] = bands[c_][1][tie_w | tie_b]
+        td.to_csv(out / "tie_dependent_calls.tsv", sep="\t", index=False, float_format="%.5f")
+        miss += CAL.compare_shared(T, a.reference_calls_table, rcols, out / "shared_genes_vs_reference.tsv", tol=CAL_TOL,
+                                   bands=bands, tie_rows={"routeW_call": tie_w, "routeB_call": tie_b})
+
     # ------------------------------------------------------------------ gate 3: the call counts
     either = T.routeW_call | T.routeB_call
     got = {"w_pairs": int(w.sum()), "w_genes": int(T.gene[w].nunique()), "b_pairs": int(b.sum()),
@@ -395,6 +428,9 @@ def main():
                      "routeB": {"rho_positive": True, "alpha_vs_gene_null": a.routeb_alpha,
                                 "alpha_leave_one_out": a.routeb_loo_alpha, "alpha_copy_number_window": a.routeb_cn_alpha}},
            "patient_share_definition": a.patient_share_definition, "seed": a.seed,
+           "gene_list_mode": a.gene_list_mode,
+           "null_pool_source": "drawn in this run" if a.null_pool_from is None else f"pinned, read from {a.null_pool_from}",
+           "reference_calls_table": None if a.reference_calls_table is None else str(a.reference_calls_table),
            "calls_recomputed_from_the_object": True, "calibration_table_used_for": "the reproduction gate only",
            "known_limits": ["mostly blind to pairs on in 3 to 5 of the patients (ruling 6, 2026-12-24)",
                             "the cross-chromosome null predicts about one Route W call in five and one Route B call in seven",

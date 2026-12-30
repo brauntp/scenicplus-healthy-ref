@@ -65,6 +65,26 @@ import linkcalls_lib as L  # noqa: E402
 
 T0 = time.time()
 TAG = "calibrate"            # call_links.py sets this to its own name
+GENE_LIST_MODES = ("versioned_ids", "v47_ids_unversioned")
+REF_TOL = 6e-6               # a reference table is written with float_format %.5f
+TIE_EPS = 1e-6               # two correlations closer than this are a tie (the lattice of a Spearman
+#                              over 37 patient averages has steps of about 3e-5 or more)
+TIE_COLUMNS = {              # null-position column -> (the candidate statistic, which null)
+    "routeW_median_null_position": ("c_med", "W"),
+    "routeB_null_position": ("b_c", "B"),
+    "routeB_leave_one_out_null_position": ("loo_c", "B"),
+    "routeB_copy_number_window_position": ("b_c", "CN"),
+}
+# the columns a gene shared with a reference calibration must reproduce (as call_links.CAL_COLUMNS)
+REFERENCE_COLUMNS = {
+    "routeW_patients_evaluable": "int", "routeW_patients_positive": "int",
+    "routeW_median_rho": "float", "routeW_median_null_position": "float",
+    "routeW_median_promoter_controlled_rho": "float",
+    "routeB_rho": "float", "routeB_null_position": "float",
+    "routeB_weakest_leave_one_out_rho": "float", "routeB_leave_one_out_null_position": "float",
+    "routeB_copy_number_window_position": "float", "routeB_copy_number_window_peaks": "int",
+    "routeB_promoter_controlled_rho": "float",
+}
 
 
 def log(m):
@@ -106,6 +126,17 @@ def add_shared_args(ap):
     ap.add_argument("--null-quantiles", type=floats, **R)
     ap.add_argument("--block-rows", type=int, **R)
     ap.add_argument("--panel-bed", **R, help="BED of pinned control intervals (chrom start end gene), or 'none'")
+    # --- a second list (ruling 17, Ted 2026-12-30). Each is off unless given, so the
+    #     invocation of 2026-12-24 is unchanged.
+    ap.add_argument("--gene-list-mode", choices=GENE_LIST_MODES, default=GENE_LIST_MODES[0],
+                    help="versioned_ids: gene_id as in the GTF, gene_name unique (the 2026-12-24 list). "
+                         "v47_ids_unversioned: gene_id without a version, matched to the GTF record with that "
+                         "id (_PAR_Y left out); everything is keyed by id and a symbol may repeat")
+    ap.add_argument("--null-pool-from", type=Path, default=None,
+                    help="null_pool.tsv.gz of an earlier run: its peaks, bins and halves are used and "
+                         "nothing is drawn. Needs --null-pool-bins-from")
+    ap.add_argument("--null-pool-bins-from", type=Path, default=None,
+                    help="null_pool_bins.tsv of that run (the accessibility bin edges, for the report)")
     for k in ("metacells", "patients", "peaks", "list-genes", "search-space-rows",
               "list-pairs", "list-genes-with-rows", "candidate-pairs", "candidate-peaks"):
         ap.add_argument(f"--expect-{k}", type=int, **R)
@@ -122,6 +153,13 @@ def get_args():
     ap.add_argument("--alpha-grid", type=floats, **R)
     ap.add_argument("--null-sample-per-gene", type=int, **R)
     ap.add_argument("--panel-genes", **R, help="space-separated gene names")
+    ap.add_argument("--per-gene-grid-max-k", type=int, default=0,
+                    help="above 0: also write grid_routeW_per_gene.tsv.gz and grid_routeB_per_gene.tsv.gz, the "
+                         "grids per gene (Route W: median summary, 1 to this many supporting patients), so "
+                         "expected-by-chance counts can be tallied for any group of genes")
+    ap.add_argument("--reference-calibration-table", type=Path, default=None,
+                    help="candidates_calibration.tsv.gz of an earlier run: every gene in both tables must "
+                         "have the same pairs and the same statistics (a gate)")
     ap.add_argument("--stop-after-candidates", action="store_true",
                     help="build the candidate set from the annotation, the search space and "
                          "--peaks-from, check the --expect figures, and stop (no object read)")
@@ -143,9 +181,38 @@ def build_candidates(a, peak_names, rna_names, rna_gene_ids):
     log(f"GTF: {sum(len(v) for v in tss['any'].values()):,} distinct TSS, "
         f"{sum(len(v) for v in tss['pc'].values()):,} protein-coding")
 
-    gl = pd.read_csv(a.gene_list, sep="\t", usecols=["gene_id", "gene_name"], dtype=str)
-    if gl.gene_id.duplicated().any() or gl.gene_name.duplicated().any():
-        die("gene list has duplicate gene_id or gene_name")
+    idmode = a.gene_list_mode == "v47_ids_unversioned"
+    gl = pd.read_csv(a.gene_list, sep="\t", dtype=str,
+                     usecols=lambda c_: c_ in ("gene_id", "gene_name", "hgnc_id"))
+    if not {"gene_id", "gene_name"} <= set(gl.columns):
+        die("gene list needs the columns gene_id and gene_name")
+    if not idmode:
+        gl = gl[["gene_id", "gene_name"]]
+        if gl.gene_id.duplicated().any() or gl.gene_name.duplicated().any():
+            die("gene list has duplicate gene_id or gene_name")
+    else:
+        # ids as given (D46): each is matched to the GTF record with the same id once the
+        # version is removed. Nothing is dropped or remapped; a miss stops the run.
+        if gl.gene_id.isna().any() or gl.gene_id.duplicated().any():
+            die("gene list has an empty or a repeated gene_id")
+        if gl.gene_id.str.contains(".", regex=False).any():
+            die("--gene-list-mode v47_ids_unversioned, but a gene_id carries a version")
+        uidx = L.unversioned_index(tss["canonical"])
+        none_ = [i for i in gl.gene_id if i not in uidx]
+        if none_:
+            die(f"{len(none_):,} list ids have no gene in the GTF (first: {none_[0]})")
+        gl["list_gene_id"] = gl.gene_id
+        gl["gene_id"] = [uidx[i] for i in gl.list_gene_id]
+        notpc = [i for i, g in zip(gl.list_gene_id, gl.gene_id) if tss["canonical"][g][3] != "protein_coding"]
+        if notpc:
+            die(f"{len(notpc):,} list ids are not protein-coding in the GTF (first: {notpc[0]})")
+        if "hgnc_id" in gl.columns:
+            dif = [f"{i} (list {h}, GTF {tss['hgnc'].get(g, '')})" for i, g, h in zip(gl.list_gene_id, gl.gene_id, gl.hgnc_id)
+                   if isinstance(h, str) and h and tss["hgnc"].get(g, "") and tss["hgnc"][g] != h]
+            if dif:
+                die(f"{len(dif):,} list ids carry another hgnc_id than the GTF: " + "; ".join(dif[:5]))
+        log(f"gene list by unversioned v47 id: {len(gl):,} ids, {int(gl.gene_name.duplicated(keep=False).sum())} "
+            f"rows share a symbol with another row")
     ss = pd.read_csv(a.search_space, sep="\t", usecols=["Name", "Gene", "Distance"], dtype=str)
     if ss.duplicated(["Name", "Gene"]).any():
         die("search space has duplicate (Name, Gene) rows")
@@ -167,8 +234,12 @@ def build_candidates(a, peak_names, rna_names, rna_gene_ids):
     gl["object_name"] = [id2name.get(i, "") for i in gl.id]
     clash = [f"{n} (list {i}, object {name2id[n]})" for n, i, o in zip(gl.gene_name, gl.id, gl.object_name)
              if n in name2id and name2id[n] != i]
-    if clash:
+    if clash and not idmode:
         die("a list symbol names a DIFFERENT gene in the object: " + "; ".join(clash))
+    if clash:
+        # by id the symbol is annotation only: the list id is matched (or not) on its own
+        log(f"{len(clash):,} list symbols name another id in the object; the list ids stand (gene_mapping.tsv): "
+            + "; ".join(clash[:5]))
     list_symbol = dict(zip(gl.object_name[gl.object_name != ""], gl.gene_name[gl.object_name != ""]))
     d = ss[ss.Gene.isin(set(list_symbol))].reset_index(drop=True)
     d["list_symbol"] = d.Gene.map(list_symbol)
@@ -231,6 +302,8 @@ def build_candidates(a, peak_names, rna_names, rna_gene_ids):
                    "gtf_name_for_this_id": "" if can is None else can[2],
                    "search_space_rows": int(n_ss.get(on, 0)), "candidate_pairs": int(n_c.get(on, 0))})
     gm = pd.DataFrame(gm)
+    if idmode:
+        gm.insert(0, "list_gene_id", gl.list_gene_id.to_numpy())
     gm["used"] = gm.candidate_pairs > 0
     gm.to_csv(a.out_dir / "gene_mapping.tsv", sep="\t", index=False)
     used = gm[gm.used].reset_index(drop=True)
@@ -293,6 +366,168 @@ def dense(x):
 
 
 # ----------------------------------------------------------------------------- scoring (shared with call_links.py)
+def pinned_null_pool(a, out, peak_names, peak_pc, is_cand, cand_peaks, peak_mean):
+    """The null pool of an earlier run, read instead of drawn (ruling 17, decision 3, option B).
+
+    A gene's null then does not depend on which other genes are on the list, so a gene on two
+    lists gets the same statistics in both runs. The file is the earlier run's null_pool.tsv.gz
+    and its rows are used in file order (peaks, bins, reference / held-out halves). Checked here:
+    the size and the bin and half layout the arguments ask for; every peak is in the object and
+    outside every protein-coding TSS zone; and the recorded mean accessibility equals this run's,
+    which ties the pool to this object and this normalisation. Not required: that a pool peak is
+    not a candidate peak of THIS list (it was not one of the list it was drawn for). A gene's
+    null uses pool peaks on other chromosomes only, so no pair is its own null; how many pool
+    peaks are candidates here, and where this list's candidate peaks fall in the pool's
+    accessibility bins, are written to null_pool_bins.tsv. Returns (columns, bin, half)."""
+    import pandas as pd
+    if a.null_pool_bins_from is None:
+        die("--null-pool-from needs --null-pool-bins-from")
+    for p in (a.null_pool_from, a.null_pool_bins_from):
+        if not p.is_file():
+            die(f"missing input: {p}")
+    d = pd.read_csv(a.null_pool_from, sep="\t", dtype={"peak": str, "half": str})
+    need = {"peak", "accessibility_bin", "half", "mean_scaled_accessibility"}
+    if not need <= set(d.columns):
+        die(f"{a.null_pool_from} lacks columns {sorted(need - set(d.columns))}")
+    if len(d) != a.null_pool_size:
+        die(f"pinned null pool has {len(d):,} peaks, --null-pool-size is {a.null_pool_size:,}")
+    if d.peak.duplicated().any():
+        die("pinned null pool repeats a peak")
+    pidx = {n: i for i, n in enumerate(np.asarray(peak_names, dtype=object))}
+    absent = [n for n in d.peak if n not in pidx]
+    if absent:
+        die(f"{len(absent):,} pinned null peaks are not in the object's ATAC var_names (first: {absent[0]})")
+    cols = np.array([pidx[n] for n in d.peak], dtype=np.int64)
+    if peak_pc[cols].any():
+        die("a pinned null peak overlaps a protein-coding TSS zone")
+    if not set(d.half) <= {"reference", "held_out"}:
+        die("pinned null pool: half must be 'reference' or 'held_out'")
+    nbin = d.accessibility_bin.to_numpy(np.int64)
+    half = (d.half == "held_out").to_numpy().astype(np.int64)
+    per_bin = a.null_pool_size // a.null_bins
+    lay = pd.crosstab(nbin, half)
+    if (sorted(lay.index) != list(range(1, a.null_bins + 1)) or list(lay.columns) != [0, 1]
+            or not (lay.to_numpy() == per_bin // 2).all()):
+        die(f"pinned null pool is not {a.null_bins} bins of {per_bin // 2:,} reference and {per_bin // 2:,} held-out peaks")
+    rec = d.mean_scaled_accessibility.to_numpy(np.float64)
+    got = peak_mean[cols]
+    bad = ~(np.abs(got - rec) <= 1e-9 * np.maximum(np.abs(rec), 1e-12))
+    if bad.any():
+        die(f"{int(bad.sum()):,} pinned null peaks do not have the mean accessibility the pool records "
+            f"(largest relative difference {float(np.max(np.abs(got - rec) / np.maximum(np.abs(rec), 1e-300))):.3g}): "
+            f"the pool was not made from this object under this normalisation")
+    b = pd.read_csv(a.null_pool_bins_from, sep="\t")
+    if list(b.bin) != list(range(1, a.null_bins + 1)) or not (b.upper.to_numpy()[:-1] == b.lower.to_numpy()[1:]).all():
+        die(f"{a.null_pool_bins_from} does not list {a.null_bins} adjoining bins")
+    edges = np.r_[b.lower.to_numpy(np.float64), float(b.upper.iloc[-1])]
+    cm = peak_mean[cand_peaks]
+    inr = (cm >= edges[0]) & (cm <= edges[-1])
+    cb = np.clip(np.searchsorted(edges, cm[inr], side="right") - 1, 0, a.null_bins - 1) + 1
+    pool_is_cand = is_cand[cols]
+    rows = [{"bin": i + 1, "lower": edges[i], "upper": edges[i + 1],
+             "candidate_peaks": int((cb == i + 1).sum()),
+             "candidate_peaks_of_the_list_the_pool_was_drawn_for": int(b.candidate_peaks.iloc[i]),
+             "pool_peaks": int((nbin == i + 1).sum()),
+             "pool_peaks_that_are_candidate_peaks_of_this_list": int((pool_is_cand & (nbin == i + 1)).sum())}
+            for i in range(a.null_bins)]
+    rows.append({"bin": "below_the_pool_range", "lower": "", "upper": edges[0],
+                 "candidate_peaks": int((cm < edges[0]).sum()),
+                 "candidate_peaks_of_the_list_the_pool_was_drawn_for": 0, "pool_peaks": 0,
+                 "pool_peaks_that_are_candidate_peaks_of_this_list": 0})
+    rows.append({"bin": "above_the_pool_range", "lower": edges[-1], "upper": "",
+                 "candidate_peaks": int((cm > edges[-1]).sum()),
+                 "candidate_peaks_of_the_list_the_pool_was_drawn_for": 0, "pool_peaks": 0,
+                 "pool_peaks_that_are_candidate_peaks_of_this_list": 0})
+    pd.DataFrame(rows).to_csv(out / "null_pool_bins.tsv", sep="\t", index=False)
+    log(f"null pool PINNED from {a.null_pool_from}: {len(cols):,} peaks, {int(pool_is_cand.sum()):,} of them "
+        f"candidate peaks of this list; {int((~inr).sum()):,} of {len(cm):,} candidate peaks outside its accessibility range")
+    return cols, nbin, half
+
+
+def tie_bands(S, eps=TIE_EPS):
+    """{null-position column: (low, high)} per candidate pair: the position when every reference
+    null within eps of the observed value is counted as below it (low) or as at-or-above it
+    (high). The position score() reports lies in [low, high]; where low < high it rests on how
+    a tie fell in floating point. Used by the shared-gene gates only; nothing is called from it."""
+    out = {c: (np.full(S.NC, np.nan), np.full(S.NC, np.nan)) for c in TIE_COLUMNS}
+    for gi in range(S.NG):
+        m = S.cand_g == gi
+        refs = {"CN": S.cn_null_sorted[gi]}
+        for k, M in (("W", S.n_med), ("B", S.Bn)):
+            r = M[gi, S.is_ref]
+            refs[k] = np.sort(r[np.isfinite(r)])
+        for c, (stat, which) in TIE_COLUMNS.items():
+            obs, ref = np.asarray(getattr(S, stat)[m], dtype=np.float64), refs[which]
+            n = len(ref)
+            if n == 0:
+                continue
+            lo = (1.0 + n - np.searchsorted(ref, obs + eps, side="right")) / (1.0 + n)
+            hi = (1.0 + n - np.searchsorted(ref, obs - eps, side="left")) / (1.0 + n)
+            out[c][0][m] = np.where(np.isnan(obs), np.nan, lo)
+            out[c][1][m] = np.where(np.isnan(obs), np.nan, hi)
+    return out
+
+
+def compare_shared(T, ref_path, columns, report_path, tol=REF_TOL, bands=None, tie_rows=None):
+    """Genes in both T and a reference table (an earlier run's candidate table) must have the
+    same pairs and, within tol, the same values in `columns` ({name: 'int' | 'float' | 'bool'}).
+    bands ({column: (low, high)}, rows as T): a value also agrees when the REFERENCE value lies
+    inside this run's tie band. tie_rows ({column: bool mask}, rows as T): rows where a
+    difference in that column is the fall of a tie; they are counted and are not a miss.
+    Writes the report and returns the list of misses (empty = reproduced)."""
+    import pandas as pd
+    ref = pd.read_csv(ref_path, sep="\t")
+    shared = sorted(set(T.gene) & set(ref.gene))
+    rep, miss = [], []
+    a_ = T.assign(_row=np.arange(len(T)))[T.gene.isin(shared).to_numpy()]
+    b_ = ref[ref.gene.isin(shared)]
+    bands, tie_rows = bands or {}, tie_rows or {}
+    ka, kb = set(zip(a_.gene, a_.peak)), set(zip(b_.gene, b_.peak))
+    st = "PASS" if (shared and ka == kb) else "FAIL"
+    rep.append({"column": "(genes in both tables)", "kind": "count", "rows_compared": len(shared),
+                "rows_differing": "", "rows_agreeing_only_within_the_tie_band": "",
+                "largest_abs_difference": "", "status": "PASS" if shared else "FAIL"})
+    rep.append({"column": "(gene, peak) pairs of those genes", "kind": "key", "rows_compared": len(ka | kb),
+                "rows_differing": len(ka ^ kb), "rows_agreeing_only_within_the_tie_band": "",
+                "largest_abs_difference": "", "status": st})
+    if not shared:
+        miss.append("no gene is in both this run and the reference table")
+    elif ka != kb:
+        miss.append(f"candidate pairs of the shared genes differ: {len(ka - kb):,} only here, {len(kb - ka):,} only in the reference")
+    m = a_.merge(b_, on=["gene", "peak"], suffixes=("", "__ref"))
+    for c_, kind in columns.items():
+        if c_ not in T.columns or c_ not in ref.columns:
+            miss.append(f"column {c_} is not in both tables")
+            rep.append({"column": c_, "kind": kind, "rows_compared": 0, "rows_differing": "",
+                        "rows_agreeing_only_within_the_tie_band": "", "largest_abs_difference": "", "status": "FAIL"})
+            continue
+        x = m[c_].to_numpy(np.float64)
+        y = m[c_ + "__ref"].to_numpy(np.float64)
+        both_nan = np.isnan(x) & np.isnan(y)
+        with np.errstate(invalid="ignore"):
+            dif = np.abs(x - y)
+        badm = ~both_nan & ~(dif <= (tol if kind == "float" else 0))
+        tied = np.zeros(len(m), dtype=bool)
+        rows_ = m._row.to_numpy()
+        if c_ in bands:
+            lo, hi = bands[c_][0][rows_], bands[c_][1][rows_]
+            with np.errstate(invalid="ignore"):
+                tied = badm & (y >= lo - tol) & (y <= hi + tol)
+        elif c_ in tie_rows:
+            tied = badm & np.asarray(tie_rows[c_], dtype=bool)[rows_]
+        badm &= ~tied
+        rep.append({"column": c_, "kind": kind, "rows_compared": len(m), "rows_differing": int(badm.sum()),
+                    "rows_agreeing_only_within_the_tie_band": int(tied.sum()),
+                    "largest_abs_difference": float(np.nanmax(dif)) if np.isfinite(dif).any() else 0.0,
+                    "status": "PASS" if not badm.any() else "FAIL"})
+        if badm.any():
+            miss.append(f"{c_}: {int(badm.sum()):,} of {len(m):,} shared rows differ")
+    pd.DataFrame(rep).to_csv(report_path, sep="\t", index=False)
+    log(f"reference check against {ref_path}: {len(shared):,} shared genes, {len(m):,} shared pairs, "
+        f"{'reproduced' if not miss else 'NOT reproduced'}")
+    return miss
+
+
 def score(a, out, rng, kq, nq, after_route_w=None, min_metacells=0):
     """Read the paired object and compute every statistic of both routes for the candidate
     pairs and for the null pool. Shared by the calibration job and by call_links.py, so that
@@ -409,28 +644,33 @@ def score(a, out, rng, kq, nq, after_route_w=None, min_metacells=0):
     cand_peaks = np.unique(cand_p)
     is_cand = np.zeros(n_peaks, dtype=bool)
     is_cand[cand_peaks] = True
-    edges = np.quantile(peak_mean[cand_peaks], np.linspace(0, 1, a.null_bins + 1))
-    elig = np.flatnonzero(~C["peak_pc"] & ~is_cand & (peak_mean >= edges[0]) & (peak_mean <= edges[-1]))
-    ebin = np.clip(np.searchsorted(edges, peak_mean[elig], side="right") - 1, 0, a.null_bins - 1)
-    per_bin = a.null_pool_size // a.null_bins
-    null_cols, null_bin, null_half, binrows = [], [], [], []
-    for b in range(a.null_bins):
-        pool = elig[ebin == b]
-        binrows.append({"bin": b + 1, "lower": edges[b], "upper": edges[b + 1],
-                        "candidate_peaks": int(((peak_mean[cand_peaks] >= edges[b]) &
-                                                (peak_mean[cand_peaks] <= edges[b + 1])).sum()),
-                        "eligible_peaks": len(pool), "drawn": min(per_bin, len(pool))})
-        if len(pool) < per_bin:
-            pd.DataFrame(binrows).to_csv(out / "null_pool_bins.tsv", sep="\t", index=False)
-            die(f"accessibility bin {b + 1} has {len(pool):,} eligible peaks, {per_bin:,} needed")
-        pick = rng.choice(pool, per_bin, replace=False)
-        null_cols.append(pick)
-        null_bin.append(np.full(per_bin, b + 1))
-        null_half.append(rng.permutation(np.arange(per_bin) % 2))     # 0 = reference, 1 = held out
-    pd.DataFrame(binrows).to_csv(out / "null_pool_bins.tsv", sep="\t", index=False)
-    null_cols = np.concatenate(null_cols)
-    null_bin = np.concatenate(null_bin)
-    null_half = np.concatenate(null_half)
+    if a.null_pool_from is None:
+        edges = np.quantile(peak_mean[cand_peaks], np.linspace(0, 1, a.null_bins + 1))
+        elig = np.flatnonzero(~C["peak_pc"] & ~is_cand & (peak_mean >= edges[0]) & (peak_mean <= edges[-1]))
+        ebin = np.clip(np.searchsorted(edges, peak_mean[elig], side="right") - 1, 0, a.null_bins - 1)
+        per_bin = a.null_pool_size // a.null_bins
+        null_cols, null_bin, null_half, binrows = [], [], [], []
+        for b in range(a.null_bins):
+            pool = elig[ebin == b]
+            binrows.append({"bin": b + 1, "lower": edges[b], "upper": edges[b + 1],
+                            "candidate_peaks": int(((peak_mean[cand_peaks] >= edges[b]) &
+                                                    (peak_mean[cand_peaks] <= edges[b + 1])).sum()),
+                            "eligible_peaks": len(pool), "drawn": min(per_bin, len(pool))})
+            if len(pool) < per_bin:
+                pd.DataFrame(binrows).to_csv(out / "null_pool_bins.tsv", sep="\t", index=False)
+                die(f"accessibility bin {b + 1} has {len(pool):,} eligible peaks, {per_bin:,} needed")
+            pick = rng.choice(pool, per_bin, replace=False)
+            null_cols.append(pick)
+            null_bin.append(np.full(per_bin, b + 1))
+            null_half.append(rng.permutation(np.arange(per_bin) % 2))     # 0 = reference, 1 = held out
+        pd.DataFrame(binrows).to_csv(out / "null_pool_bins.tsv", sep="\t", index=False)
+        null_cols = np.concatenate(null_cols)
+        null_bin = np.concatenate(null_bin)
+        null_half = np.concatenate(null_half)
+    else:
+        # ruling 17, decision 3 (option B): the pool of an earlier run, pinned; nothing is drawn
+        null_cols, null_bin, null_half = pinned_null_pool(
+            a, out, Am.var_names.to_numpy(), C["peak_pc"], is_cand, cand_peaks, peak_mean)
     NN = len(null_cols)
     is_ref, is_test = null_half == 0, null_half == 1
     pd.DataFrame({"peak": Am.var_names.to_numpy()[null_cols], "accessibility_bin": null_bin,
@@ -636,6 +876,29 @@ def write_routeW_grid(S, a, out, rng, alphas, kq):
                         rho=Wc, partial_rho=Wc_part, patient_index=plabel.astype(str), n_metacells=n_per,
                         support_quantiles=np.array(kq), support_threshold=thr.astype(np.float32), genes=genes.astype(str))
 
+    if a.per_gene_grid_max_k > 0:
+        # the median rows of the grid above, per gene (no draw from rng)
+        cg = S.cand_g
+        n_valid = test_valid.sum(1)
+        n_cand = np.bincount(cg, minlength=NG)
+        rows = []
+        for al in alphas:
+            ok_c = pW_med_c <= al
+            ok_t = test_valid & (pW_med_t <= al)
+            for j, q in enumerate(kq):
+                Kt = n_K[j][:, is_test]
+                for k in range(1, a.per_gene_grid_max_k + 1):
+                    mc = ok_c & (c_K[:, j] >= k)
+                    rows.append(pd.DataFrame({
+                        "gene": genes, "summary": "median", "alpha_summary_vs_gene_null": al,
+                        "support_quantile": q, "min_supporting_patients": k,
+                        "held_out_null_pairs": n_valid,
+                        "held_out_null_pairs_meeting": (ok_t & (Kt >= k)).sum(1),
+                        "candidate_pairs": n_cand,
+                        "candidate_pairs_meeting": np.bincount(cg[mc], minlength=NG),
+                        "candidate_pairs_meeting_positive": np.bincount(cg[mc & (c_med > 0)], minlength=NG)}))
+        pd.concat(rows).to_csv(out / "grid_routeW_per_gene.tsv.gz", sep="\t", index=False)
+
 
 # ----------------------------------------------------------------------------- main
 def main():
@@ -688,6 +951,23 @@ def main():
                               "candidate_pairs_meeting": int(ok_c.sum()),
                               "candidate_pairs_meeting_positive": int((ok_c & (b_c > 0)).sum())})
     pd.DataFrame(gridB).to_csv(out / "grid_routeB.tsv", sep="\t", index=False)
+    if a.per_gene_grid_max_k > 0:
+        nB_valid = testB_valid.sum(1)
+        n_cand = np.bincount(cand_g, minlength=NG)
+        rowsB = []
+        for al in alphas:
+            for loo in (0, 1):
+                for acn in [None] + alphas:
+                    ok_c = (pB_c <= al) & ((pBloo_c <= al) if loo else True) & ((pcn_c <= acn) if acn else True)
+                    ok_t = testB_valid & (pB_t <= al) & ((pBloo_t <= al) if loo else True) & ((pcn_t <= acn) if acn else True)
+                    rowsB.append(pd.DataFrame({
+                        "gene": genes, "alpha_vs_gene_null": al, "leave_one_out_also_at_alpha": bool(loo),
+                        "alpha_vs_copy_number_window": "none" if acn is None else acn,
+                        "held_out_null_pairs": nB_valid, "held_out_null_pairs_meeting": ok_t.sum(1),
+                        "candidate_pairs": n_cand,
+                        "candidate_pairs_meeting": np.bincount(cand_g[ok_c], minlength=NG),
+                        "candidate_pairs_meeting_positive": np.bincount(cand_g[ok_c & (b_c > 0)], minlength=NG)}))
+        pd.concat(rowsB).to_csv(out / "grid_routeB_per_gene.tsv.gz", sep="\t", index=False)
 
     # ------------------------------------------------------------------ null distributions, per gene
     nd = C["gtab"].copy()
@@ -760,7 +1040,17 @@ def main():
     T["routeB_copy_number_window_position"] = pcn_c
     T["routeB_copy_number_window_peaks"] = cn_n[cand_g]
     T["routeB_promoter_controlled_rho"] = b_part
-    T.to_csv(out / "candidates_calibration.tsv.gz", sep="\t", index=False, float_format="%.5f")
+    ref_miss = []
+    if a.reference_calibration_table is not None:
+        cols = dict(REFERENCE_COLUMNS)
+        cols.update({f"routeW_patients_above_own_null_q{q:g}": "int" for q in kq})
+        ref_miss = compare_shared(T, a.reference_calibration_table, cols, out / "shared_genes_vs_reference.tsv",
+                                  bands=tie_bands(S))
+    tname = "candidates_calibration.tsv.gz" if not ref_miss else "DIVERGED_candidates_calibration.tsv.gz"
+    T.to_csv(out / tname, sep="\t", index=False, float_format="%.5f")
+    if ref_miss:
+        die("genes shared with the reference run do not reproduce it -- " + "; ".join(ref_miss)
+            + f". The table is {tname}; no result marker. Back to Ted.")
 
     # ------------------------------------------------------------------ Route W / Route B split
     split = []
@@ -779,7 +1069,8 @@ def main():
     panel = T[T.gene.isin(pg) | T.list_symbol.isin(pg)].copy()
     panel["in_pinned_interval"] = ""
     if a.panel_bed != "none":
-        bed = pd.read_csv(a.panel_bed, sep="\t", header=None, names=["chrom", "start", "end", "gene"], comment="#")
+        bed = pd.read_csv(a.panel_bed, sep="\t", header=None, names=["chrom", "start", "end", "gene"], comment="#",
+                          usecols=[0, 1, 2, 3])
         hit = np.zeros(len(panel), dtype=bool)
         for r in bed.itertuples():
             hit |= ((panel.gene == r.gene) & (panel.chrom == r.chrom) & (panel.start < r.end) & (panel.end > r.start)).to_numpy()
@@ -795,6 +1086,10 @@ def main():
            "candidate_pairs_not_evaluable_in_every_patient": int((c_neval < NP).sum()),
            "panel_genes_missing": panel_missing, "panel_bed": a.panel_bed,
            "matrix_fraction_not_count_means": worst, "seed": a.seed,
+           "gene_list_mode": a.gene_list_mode,
+           "null_pool_source": "drawn in this run" if a.null_pool_from is None else f"pinned, read from {a.null_pool_from}",
+           "reference_calibration_table": None if a.reference_calibration_table is None else str(a.reference_calibration_table),
+           "per_gene_grid_max_k": a.per_gene_grid_max_k,
            "additions_not_in_the_approved_design": [
                "null pool split into reference and held-out halves",
                "Route W summarised as both median and mean of per-patient correlations",

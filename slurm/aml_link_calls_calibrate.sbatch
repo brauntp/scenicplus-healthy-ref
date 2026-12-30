@@ -75,6 +75,25 @@ BYTES="$(wc -c < "$H5MU" | tr -d ' ')"
 echo "hashing the paired object ($BYTES bytes) -- minutes"
 b2_sha256_check "$H5MU" "$LC_H5MU_SHA256"
 
+# --- optional keys of a second list (ruling 17, Ted 2026-12-30). All unset = the run of 2026-12-24.
+#     Pins are checked here, BEFORE the first mkdir.
+OPT_ARGS=(); OPT_ROWS=()
+opt_pinned() {   # opt_pinned KEY_REL KEY_SHA FLAG : a file under RUN_DIR, pinned, passed as FLAG
+    local rel="${!1:-}" sha="${!2:-}"
+    [[ -n "$rel" ]] || return 0
+    [[ -n "$sha" ]] || b2_die "$1 is set but $2 is empty in $B2_ENV"
+    b2_sha256_check "$RUN_DIR/$rel" "$sha"
+    OPT_ARGS+=("$3" "$RUN_DIR/$rel"); OPT_ROWS+=("$RUN_DIR/$rel|$sha|$2")
+}
+[[ -z "${LC_GENE_LIST_MODE:-}" ]] || OPT_ARGS+=(--gene-list-mode "$LC_GENE_LIST_MODE")
+if [[ -n "${LC_NULL_POOL_FROM_REL:-}" && -z "${LC_NULL_POOL_BINS_FROM_REL:-}" ]]; then
+    b2_die "LC_NULL_POOL_FROM_REL is set but LC_NULL_POOL_BINS_FROM_REL is empty in $B2_ENV"
+fi
+opt_pinned LC_NULL_POOL_FROM_REL LC_NULL_POOL_FROM_SHA256 --null-pool-from
+opt_pinned LC_NULL_POOL_BINS_FROM_REL LC_NULL_POOL_BINS_FROM_SHA256 --null-pool-bins-from
+opt_pinned LC_REFERENCE_CALIBRATION_TABLE_REL LC_REFERENCE_CALIBRATION_TABLE_SHA256 --reference-calibration-table
+[[ -z "${LC_PER_GENE_GRID_MAX_K:-}" ]] || OPT_ARGS+=(--per-gene-grid-max-k "$LC_PER_GENE_GRID_MAX_K")
+
 mkdir -p "$RUN_DIR/$D_LINK_CALLS"; b2_fresh_dir "$OUT"
 b2_clean_env "$PAIRING_ENV"
 b2_activate "$PAIRING_ENV"
@@ -91,6 +110,8 @@ print('env ok:', 'anndata', anndata.__version__, 'mudata', mudata.__version__, '
   printf '%s\t%s\t%s\t%s\n' "$SS" "$(wc -c < "$SS" | tr -d ' ')" "$LC_SEARCH_SPACE_SHA256" "LC_SEARCH_SPACE_SHA256"
   printf '%s\t%s\t%s\t%s\n' "$LC_GENE_LIST" "$(wc -c < "$LC_GENE_LIST" | tr -d ' ')" "$LC_GENE_LIST_SHA256" "LC_GENE_LIST_SHA256"
   printf '%s\t%s\t%s\t%s\n' "$LC_GTF" "$(wc -c < "$LC_GTF" | tr -d ' ')" "$LC_GTF_SHA256" "LC_GTF_SHA256"
+  for R_ in ${OPT_ROWS[@]+"${OPT_ROWS[@]}"}; do IFS='|' read -r R_PATH R_SHA R_KEY <<< "$R_"; printf '%s\t%s\t%s\t%s\n' "$R_PATH" "$(wc -c < "$R_PATH" | tr -d ' ')" "$R_SHA" "$R_KEY"; done
+  [[ -z "${LC_BASE_ENV:-}" ]] || printf '%s\t%s\t%s\t%s\n' "$LC_BASE_ENV" "$(wc -c < "$LC_BASE_ENV" | tr -d ' ')" "$(sha256sum "$LC_BASE_ENV" | cut -d' ' -f1)" "recorded (sourced by the config above)"
   printf '%s\t%s\t%s\t%s\n' "$B2_ENV" "$(wc -c < "$B2_ENV" | tr -d ' ')" "$(sha256sum "$B2_ENV" | cut -d' ' -f1)" "recorded"
 } > "$OUT/inputs_sha256.tsv"
 
@@ -112,6 +133,7 @@ ${TIMEV[@]+"${TIMEV[@]}"} python "$B2_CODE/06_link_calls/calibrate_link_calls.py
     --expect-list-genes "$LC_EXPECT_LIST_GENES" --expect-search-space-rows "$LC_EXPECT_SEARCH_SPACE_ROWS" \
     --expect-list-pairs "$LC_EXPECT_LIST_PAIRS" --expect-list-genes-with-rows "$LC_EXPECT_LIST_GENES_WITH_ROWS" \
     --expect-candidate-pairs "$LC_EXPECT_CANDIDATE_PAIRS" --expect-candidate-peaks "$LC_EXPECT_CANDIDATE_PEAKS" \
+    ${OPT_ARGS[@]+"${OPT_ARGS[@]}"} \
     2>&1 | tee "$OUT/run.log"
 RC=${PIPESTATUS[0]}
 echo "=== calibration finished $(date) (exit $RC) ==="
@@ -123,6 +145,14 @@ if [[ $RC -eq 0 ]]; then
              candidates_routeW_per_patient.npz null_held_out_sample_routeW_per_patient.npz route_split.tsv panel_gene_pairs.tsv; do
         [[ -s "$OUT/$F" ]] || { echo "output missing or empty: $F" >&2; RC=5; }
     done
+    if [[ -n "${LC_PER_GENE_GRID_MAX_K:-}" && "${LC_PER_GENE_GRID_MAX_K:-0}" != 0 ]]; then
+        for F in grid_routeW_per_gene.tsv.gz grid_routeB_per_gene.tsv.gz; do
+            [[ -s "$OUT/$F" ]] || { echo "output missing or empty: $F" >&2; RC=5; }
+        done
+    fi
+    if [[ -n "${LC_REFERENCE_CALIBRATION_TABLE_REL:-}" ]]; then
+        [[ -s "$OUT/shared_genes_vs_reference.tsv" ]] || { echo "output missing or empty: shared_genes_vs_reference.tsv" >&2; RC=5; }
+    fi
 fi
 if [[ $RC -eq 0 ]]; then
     head -1 "$OUT/CALIBRATION_RESULT.txt" | grep -q '^LINK CALL CALIBRATION REPORTED' \

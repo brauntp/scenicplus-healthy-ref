@@ -631,6 +631,222 @@ def check_calls(root: Path) -> None:
     C.done()
 
 
+# =============================================================================
+# a SECOND list on the first list's outputs (ruling 17, Ted 2026-12-30)
+# =============================================================================
+def make_second(root: Path) -> None:
+    """A gene-id list that shares ten genes with the first list, leaves four out, adds six
+    genes of its own, and repeats one symbol under two ids. Written after the first list's
+    calibration and calls exist, because its config pins them."""
+    import pandas as pd
+    root = root.resolve()
+    run = root / "run"
+    peaks, lg, other = design()
+    pname = np.array([f"{c}:{s}-{e}" for c, s, e in peaks])
+    tss_pc = [(c, t) for _, _, _, c, t, _ in lg if t >= 0] + [("chr4", 1_900_250)]
+    tss_pc.append((lg[3][3], lg[3][4] + 30_000))
+    tss_pc += [(c, t) for _, _, c, t, _, gt in other if gt == "protein_coding"]
+    pc, _ = classify(peaks, tss_pc, tss_pc)
+    keep_lg = lg[:10] + lg[14:16]                 # LG01..LG10; LG15 (id not in the object); LGALIAS
+    og = [o for o in other[:10] if o[5] == "protein_coding"]     # genes of this list only, with rows
+    rows = [(x[0].split(".")[0], x[1]) for x in keep_lg] + [(o[0].split(".")[0], o[1]) for o in og]
+    dup_at = len(keep_lg)
+    rows[dup_at] = (rows[dup_at][0], "LG01")      # a second id under the symbol LG01 (the PINX1 case)
+    glp = root / "gene_list_ids.tsv"
+    good = pd.DataFrame({"gene_id": [r[0] for r in rows], "gene_name": [r[1] for r in rows], "hgnc_id": "", "route": 1})
+    good.to_csv(glp, sep="\t", index=False)
+    bad = {}
+    b = good.copy(); b.loc[0, "gene_id"] = lg[0][0]
+    bad["versioned"] = b
+    b = good.copy(); b.loc[0, "gene_id"] = "ENSG00000777777"
+    bad["unknown"] = b
+    lnc = [o for o in other if o[5] != "protein_coding"][0]
+    b = good.copy(); b.loc[0, "gene_id"] = lnc[0].split(".")[0]
+    bad["lncrna"] = b
+    b = good.copy(); b.loc[1, "gene_id"] = b.gene_id[0]
+    bad["repeated"] = b
+    for k, v in bad.items():
+        v.to_csv(root / f"gene_list_ids_{k}.tsv", sep="\t", index=False)
+
+    names = [x[2] for x in keep_lg if x[4] >= 0] + [o[1] for o in og]
+    ss = pd.read_csv(run / "05_scenicplus_discovery" / "search_space.tsv", sep="\t", dtype=str)
+    d = ss[ss.Gene.isin(names)]
+    pidx = {n: i for i, n in enumerate(pname)}
+    cand = d[~pc[[pidx[n] for n in d.Name]]]
+    exp = {"list_genes": len(rows), "search_space_rows": len(ss), "list_pairs": len(d),
+           "list_genes_with_rows": int(d.Gene.nunique()), "candidate_pairs": len(cand),
+           "candidate_peaks": int(cand.Name.nunique())}
+    cal, calls = run / "07_link_calls" / "calibration", run / "07_link_calls" / "calls"
+    pool = pd.read_csv(cal / "null_pool.tsv.gz", sep="\t")
+    # a reference table with one value of a shared gene changed: the gate must stop on it
+    ref = pd.read_csv(cal / "candidates_calibration.tsv.gz", sep="\t")
+    i = int(np.flatnonzero((ref.gene == lg[4][2]).to_numpy() & ref.routeB_rho.notna().to_numpy())[0])
+    ref.loc[i, "routeB_rho"] = ref.routeB_rho[i] + 0.01
+    tam = run / "07_link_calls" / "reference_tampered.tsv.gz"
+    ref.to_csv(tam, sep="\t", index=False, float_format="%.5f")
+    lines = [
+        "D_LINK_CALLS=07_link_calls_second",
+        f"LC_GENE_LIST={glp}", f"LC_GENE_LIST_SHA256={sha(glp)}", "LC_GENE_LIST_MODE=v47_ids_unversioned",
+        f"LC_EXPECT_LIST_GENES={exp['list_genes']}", f"LC_EXPECT_LIST_PAIRS={exp['list_pairs']}",
+        f"LC_EXPECT_LIST_GENES_WITH_ROWS={exp['list_genes_with_rows']}",
+        f"LC_EXPECT_CANDIDATE_PAIRS={exp['candidate_pairs']}", f"LC_EXPECT_CANDIDATE_PEAKS={exp['candidate_peaks']}",
+        "LC_NULL_POOL_FROM_REL=07_link_calls/calibration/null_pool.tsv.gz",
+        f"LC_NULL_POOL_FROM_SHA256={sha(cal / 'null_pool.tsv.gz')}",
+        "LC_NULL_POOL_BINS_FROM_REL=07_link_calls/calibration/null_pool_bins.tsv",
+        f"LC_NULL_POOL_BINS_FROM_SHA256={sha(cal / 'null_pool_bins.tsv')}",
+        "LC_REFERENCE_CALIBRATION_TABLE_REL=07_link_calls/calibration/candidates_calibration.tsv.gz",
+        f"LC_REFERENCE_CALIBRATION_TABLE_SHA256={sha(cal / 'candidates_calibration.tsv.gz')}",
+        "LC_PER_GENE_GRID_MAX_K=3",
+        "LC_CALIBRATION_TABLE_REL=07_link_calls_second/calibration/candidates_calibration.tsv.gz",
+        "LC_REFERENCE_CALLS_TABLE_REL=07_link_calls/calls/candidates_calls.tsv.gz",
+        f"LC_REFERENCE_CALLS_TABLE_SHA256={sha(calls / 'candidates_calls.tsv.gz')}"]
+    (root / "second.env.lines").write_text("\n".join(lines) + "\n")
+    (root / "second_design.json").write_text(json.dumps({
+        "expect": exp, "shared": [x[2] for x in keep_lg if x[4] >= 0], "only_second": [o[1] for o in og],
+        "only_first": [x[2] for x in lg[10:14]], "dup_symbol": "LG01", "dup_object_name": og[0][1],
+        "not_in_object_id": lg[14][0].split(".")[0], "tampered_sha": sha(tam),
+        "pool_peaks_candidate_here": int(pool.peak.isin(set(cand.Name)).sum()),
+        "bad_lists": {k: [str(root / f"gene_list_ids_{k}.tsv"), sha(root / f"gene_list_ids_{k}.tsv")] for k in bad}}, indent=1))
+    print(f"second list: {exp['list_genes']} ids, {exp['candidate_pairs']} candidate pairs over {exp['candidate_peaks']} peaks")
+
+
+def bad_list_lines(root: Path, kind: str) -> None:
+    D = json.loads((root.resolve() / "second_design.json").read_text())
+    p, s = D["bad_lists"][kind]
+    print(f"LC_GENE_LIST={p}\nLC_GENE_LIST_SHA256={s}")
+
+
+def check_second(root: Path) -> None:
+    import pandas as pd
+    C = ft.Checks()
+    root = root.resolve()
+    D = json.loads((root / "second_design.json").read_text())
+    ref = root / "run" / "07_link_calls" / "calibration"
+    out = root / "run" / "07_link_calls_second" / "calibration"
+    res = json.loads((out / "CALIBRATION_RESULT.txt").read_text().split("\n", 1)[1])
+    C.ok(res["calls_made"] == 0 and res["gene_list_mode"] == "v47_ids_unversioned"
+         and res["null_pool_source"].startswith("pinned") and res["per_gene_grid_max_k"] == 3,
+         "result records the id mode, the pinned pool and no call")
+    cc = pd.read_csv(out / "candidate_counts.tsv", sep="\t").set_index("quantity")
+    C.ok((cc.status[cc.status != "reported"] == "PASS").all() and int(cc.value["candidate_pairs"]) == D["expect"]["candidate_pairs"],
+         "candidate counts equal the direct-loop counts")
+    gm = pd.read_csv(out / "gene_mapping.tsv", sep="\t", dtype=str)
+    C.ok("list_gene_id" in gm.columns and not gm.list_gene_id.str.contains(".", regex=False).any()
+         and gm.gene_id_v47.str.contains(".", regex=False).all(), "gene mapping carries the list id and the GTF's versioned id")
+    dup = gm[gm.list_symbol == D["dup_symbol"]]
+    C.ok(len(dup) == 2 and set(dup.object_name) == {D["dup_symbol"], D["dup_object_name"]} and (dup.used == "True").all(),
+         "two ids under one symbol are both carried, each under its own object gene")
+    nio = gm[gm.list_gene_id == D["not_in_object_id"]]
+    C.ok(len(nio) == 1 and nio.id_in_object.iloc[0] == "False" and nio.used.iloc[0] == "False", "an id absent from the object is reported, not tested")
+
+    T, R = pd.read_csv(out / "candidates_calibration.tsv.gz", sep="\t"), pd.read_csv(ref / "candidates_calibration.tsv.gz", sep="\t")
+    C.ok(set(T.gene) == set(D["shared"]) | set(D["only_second"]), "the table holds the shared genes and this list's own genes")
+    C.ok(not set(T.gene) & set(D["only_first"]) and set(D["only_first"]) <= set(R.gene), "genes of the first list only are not here")
+    m = T[T.gene.isin(D["shared"])].merge(R[R.gene.isin(D["shared"])], on=["gene", "peak"], suffixes=("", "__r"), how="outer", indicator=True)
+    C.ok((m._merge == "both").all() and len(m) == int(R.gene.isin(D["shared"]).sum()) > 0, "shared genes have the same pairs in both runs")
+    num = [c for c in R.columns if c in T.columns and c not in ("gene", "peak", "list_symbol", "chrom", "noncoding_tss_genes",
+                                                                 "search_space_distance")]
+    pos = [c for c in num if c.endswith("null_position") or c.endswith("window_position")]
+    worst = max(float(np.nanmax(np.abs(m[c].astype(float) - m[c + "__r"].astype(float)))) for c in num if c not in pos)
+    same_nan = all((m[c].isna() == m[c + "__r"].isna()).all() for c in num)
+    C.ok(len(num) >= 20 and worst <= 1e-5 and same_nan,
+         f"every statistic of a shared gene that is not a null position equals the first run's ({len(num) - len(pos)} columns)", f"worst {worst}")
+    # a null position may differ by whole nulls where the observed value ties with the null
+    sgr = pd.read_csv(out / "shared_genes_vs_reference.tsv", sep="\t").set_index("column")
+    n_moved = {c: int((np.abs(m[c].astype(float) - m[c + "__r"].astype(float)) > 1e-5).sum()) for c in pos}
+    C.ok(len(pos) == 5 and all(n_moved[c] == (int(sgr.rows_agreeing_only_within_the_tie_band[c]) if c in sgr.index else 0) for c in pos)
+         and sum(n_moved.values()) <= 5,
+         "null positions of shared genes equal the first run's, but for the rows the job reports as ties", str(n_moved))
+    own = T[T.gene.isin(D["only_second"])]
+    C.ok(len(own) > 0 and own.routeB_rho.notna().any() and own.routeW_median_null_position.notna().any(),
+         "genes of this list only are scored against the pinned pool")
+    C.ok((T.list_symbol[T.gene == D["dup_object_name"]] == D["dup_symbol"]).all(), "the repeated symbol is annotation on the other id's rows")
+
+    za, zb = np.load(out / "candidates_routeW_per_patient.npz"), np.load(ref / "candidates_routeW_per_patient.npz")
+    ka = {(g, p): i for i, (g, p) in enumerate(zip(za["gene"], za["peak"]))}
+    ia = np.array([ka[(g, p)] for g, p in zip(zb["gene"], zb["peak"]) if g in set(D["shared"])])
+    ib = np.array([i for i, g in enumerate(zb["gene"]) if g in set(D["shared"])])
+    C.ok(np.allclose(za["rho"][ia], zb["rho"][ib], atol=1e-6, equal_nan=True), "per-patient correlations of shared pairs are equal")
+    ga, gb = list(za["genes"]), list(zb["genes"])
+    sh = [g for g in gb if g in set(D["shared"])]
+    C.ok(np.allclose(za["support_threshold"][:, :, [ga.index(g) for g in sh]], zb["support_threshold"][:, :, [gb.index(g) for g in sh]],
+                     atol=1e-6, equal_nan=True), "per-patient null thresholds of shared genes are equal")
+
+    C.ok(gzip.open(out / "null_pool.tsv.gz").read() == gzip.open(ref / "null_pool.tsv.gz").read(), "the pool written is the pool pinned")
+    for f in ("patients.tsv", "patient_key.DO_NOT_EXPORT.tsv"):
+        C.ok((out / f).read_bytes() == (ref / f).read_bytes(), f"{f} equals the first run's (same seed, same patient index)")
+    nb = pd.read_csv(out / "null_pool_bins.tsv", sep="\t")
+    C.ok(list(nb.bin.astype(str))[-2:] == ["below_the_pool_range", "above_the_pool_range"]
+         and int(nb.candidate_peaks.sum()) == D["expect"]["candidate_peaks"], "every candidate peak is placed in a pool bin or outside the range")
+    C.ok(int(nb.pool_peaks_that_are_candidate_peaks_of_this_list.sum()) == D["pool_peaks_candidate_here"] > 0
+         and int(nb.pool_peaks.sum()) == NULL_POOL, "pool peaks that are candidates of this list are counted, and there are some")
+    sg = pd.read_csv(out / "shared_genes_vs_reference.tsv", sep="\t")
+    C.ok((sg.status == "PASS").all() and int(sg.rows_compared[sg.column == "(genes in both tables)"].iloc[0]) == len(D["shared"])
+         and len(sg) == 2 + 12 + 4, "the shared-gene report: every row PASS, 12 statistics and 4 support counts")
+
+    # the per-gene grids add up to the pooled grids
+    gw, gwg = pd.read_csv(out / "grid_routeW.tsv", sep="\t", dtype=str), pd.read_csv(out / "grid_routeW_per_gene.tsv.gz", sep="\t")
+    gw = gw[(gw.summary == "median") & (gw.alpha_summary_vs_gene_null != "none")].astype(
+        {"alpha_summary_vs_gene_null": float, "support_quantile": float, "min_supporting_patients": int,
+         "held_out_null_pairs": int, "held_out_null_call_rate": float, "candidate_pairs_meeting": int,
+         "candidate_pairs_meeting_positive": int})
+    key = ["alpha_summary_vs_gene_null", "support_quantile", "min_supporting_patients"]
+    s = gwg.groupby(key)[["held_out_null_pairs", "held_out_null_pairs_meeting", "candidate_pairs", "candidate_pairs_meeting",
+                          "candidate_pairs_meeting_positive"]].sum().reset_index().merge(gw, on=key, suffixes=("", "__pooled"))
+    C.ok(len(s) == gwg[key].drop_duplicates().shape[0] == 4 * 4 * 3 and gwg.gene.nunique() == T.gene.nunique()
+         and (s.held_out_null_pairs == s.held_out_null_pairs__pooled).all()
+         and np.allclose(s.held_out_null_pairs_meeting / s.held_out_null_pairs, s.held_out_null_call_rate, rtol=0, atol=1e-12)
+         and (s.candidate_pairs_meeting == s.candidate_pairs_meeting__pooled).all()
+         and (s.candidate_pairs_meeting_positive == s.candidate_pairs_meeting_positive__pooled).all()
+         and (s.candidate_pairs == len(T)).all(), "per-gene Route W grid sums to the pooled grid (48 cells)")
+    gb_, gbg = pd.read_csv(out / "grid_routeB.tsv", sep="\t", dtype=str), pd.read_csv(out / "grid_routeB_per_gene.tsv.gz", sep="\t", dtype={"alpha_vs_copy_number_window": str})
+    keyb = ["alpha_vs_gene_null", "leave_one_out_also_at_alpha", "alpha_vs_copy_number_window"]
+    gb_ = gb_.astype({"alpha_vs_gene_null": float, "held_out_null_pairs": int, "held_out_null_call_rate": float,
+                      "candidate_pairs_meeting": int, "candidate_pairs_meeting_positive": int})
+    gb_["leave_one_out_also_at_alpha"] = gb_.leave_one_out_also_at_alpha == "True"
+    sb = gbg.groupby(keyb)[["held_out_null_pairs", "held_out_null_pairs_meeting", "candidate_pairs_meeting",
+                            "candidate_pairs_meeting_positive"]].sum().reset_index().merge(gb_, on=keyb, suffixes=("", "__pooled"))
+    C.ok(len(sb) == len(gb_) == 4 * 2 * 5 and (sb.held_out_null_pairs == sb.held_out_null_pairs__pooled).all()
+         and np.allclose(sb.held_out_null_pairs_meeting / sb.held_out_null_pairs, sb.held_out_null_call_rate, rtol=0, atol=1e-12)
+         and (sb.candidate_pairs_meeting == sb.candidate_pairs_meeting__pooled).all()
+         and (sb.candidate_pairs_meeting_positive == sb.candidate_pairs_meeting_positive__pooled).all(),
+         "per-gene Route B grid sums to the pooled grid (40 cells)")
+    inp = (out / "inputs_sha256.tsv").read_text()
+    C.ok(all(k in inp for k in ("LC_NULL_POOL_FROM_SHA256", "LC_NULL_POOL_BINS_FROM_SHA256", "LC_REFERENCE_CALIBRATION_TABLE_SHA256")),
+         "the pinned pool and the reference table are in inputs_sha256.tsv")
+    sums = (out / "SHA256SUMS").read_text()
+    C.ok(all(f in sums for f in ("grid_routeW_per_gene.tsv.gz", "grid_routeB_per_gene.tsv.gz", "shared_genes_vs_reference.tsv")),
+         "the new outputs are in SHA256SUMS")
+    C.done()
+
+
+def check_second_calls(root: Path) -> None:
+    import pandas as pd
+    C = ft.Checks()
+    root = root.resolve()
+    D = json.loads((root / "second_design.json").read_text())
+    ref = root / "run" / "07_link_calls" / "calls"
+    out = root / "run" / "07_link_calls_second" / "calls"
+    C.ok((out / "CALLS_RESULT.txt").read_text().startswith("LINK CALLS WRITTEN"), "marker line")
+    res = json.loads((out / "CALLS_RESULT.txt").read_text().split("\n", 1)[1])
+    C.ok(res["gene_list_mode"] == "v47_ids_unversioned" and res["null_pool_source"].startswith("pinned")
+         and res["reference_calls_table"].endswith("07_link_calls/calls/candidates_calls.tsv.gz"), "result records mode, pool and reference")
+    T, R = pd.read_csv(out / "candidates_calls.tsv.gz", sep="\t"), pd.read_csv(ref / "candidates_calls.tsv.gz", sep="\t")
+    m = T[T.gene.isin(D["shared"])].merge(R[R.gene.isin(D["shared"])], on=["gene", "peak"], suffixes=("", "__r"), how="outer", indicator=True)
+    C.ok((m._merge == "both").all() and (m.route == m.route__r).all() and (m.routeW_patients_supporting == m.routeW_patients_supporting__r).all(),
+         "every shared pair has the route label and supporting-patient count of the first run")
+    C.ok(int((m.route != "none").sum()) >= 2 and {"W", "both"} & set(m.route) and {"B", "both"} & set(m.route),
+         "the shared genes hold calls of both routes (the planted pairs)")
+    C.ok(T.gene.isin(D["only_second"]).sum() > 0, "this list's own genes are in the calls table")
+    sg = pd.read_csv(out / "shared_genes_vs_reference.tsv", sep="\t")
+    C.ok((sg.status == "PASS").all() and {"routeW_call", "routeB_call", "routeW_patients_supporting"} <= set(sg.column),
+         "the shared-gene report covers the two call columns and passes")
+    cr = pd.read_csv(out / "calibration_reproduced.tsv", sep="\t")
+    C.ok((cr.status == "PASS").all(), "this list's own calibration is reproduced")
+    C.ok("LC_REFERENCE_CALLS_TABLE_SHA256" in (out / "inputs_sha256.tsv").read_text(), "the reference calls table is in inputs_sha256.tsv")
+    C.done()
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -644,9 +860,22 @@ if __name__ == "__main__":
     c2.add_argument("--root", type=Path, required=True)
     e = sub.add_parser("expect_lines")
     e.add_argument("--counts", type=Path, required=True)
+    for name_ in ("make_second", "check_second", "check_second_calls"):
+        sub.add_parser(name_).add_argument("--root", type=Path, required=True)
+    bl = sub.add_parser("bad_list_lines")
+    bl.add_argument("--root", type=Path, required=True)
+    bl.add_argument("--kind", required=True)
     a = ap.parse_args()
     if a.cmd == "unit":
         unit()
+    elif a.cmd == "make_second":
+        make_second(a.root)
+    elif a.cmd == "check_second":
+        check_second(a.root)
+    elif a.cmd == "check_second_calls":
+        check_second_calls(a.root)
+    elif a.cmd == "bad_list_lines":
+        bad_list_lines(a.root, a.kind)
     elif a.cmd == "make":
         make(a.root, a.code)
     elif a.cmd == "check_calls":

@@ -42,6 +42,13 @@ val() { bash -c "set -a; source '$SRC/config/aml.env'; printf '%s' \"\${$1-UNSET
     && ok gene_list_in_repo_matches_its_pin || bad gene_list_in_repo_matches_its_pin
 grep -q 'cutoff\|--min-\|--k ' <<< "$("$PY" "$SRC/06_link_calls/calibrate_link_calls.py" --help | grep -- '^  --')" \
     && bad calibration_script_takes_no_cutoff || ok calibration_script_takes_no_cutoff
+"$PY" - "$SRC/06_link_calls" <<'PYEOF' && ok reference_columns_are_the_calling_jobs_calibration_columns || bad reference_columns_are_the_calling_jobs_calibration_columns
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import calibrate_link_calls as CAL, call_links as CL
+assert CAL.REFERENCE_COLUMNS == CL.CAL_COLUMNS and CAL.REF_TOL == CL.CAL_TOL
+PYEOF
 
 mkdir "$CODE"
 ( cd "$SRC" && tar --exclude=.git --exclude=__pycache__ -cf - . ) | ( cd "$CODE" && tar -xf - )
@@ -233,6 +240,123 @@ for F in candidates_calls.tsv.gz call_counts.tsv called_peaks_routeW.bed called_
     cmp -s <(gzip -cdf "$RUN/calls_first/$F") <(gzip -cdf "$OUTC/$F") || { same=0; echo "differs: $F"; }
 done
 [[ $same -eq 1 ]] && ok calls_rerun_is_identical || bad calls_rerun_is_identical
+
+# =============================================================================
+# a SECOND list (ruling 17, Ted 2026-12-30): gene-id mode, the first run's null pool
+# pinned, genes on both lists gated against the first run, per-gene grids
+# =============================================================================
+echo "== second list: the real second-list config =="
+GOENV="$SRC/config/aml_link_calls_go_pinned.env"
+val2() { bash -c "set -a; source '$GOENV'; printf '%s' \"\${$1-UNSET}\""; }
+[[ "$(val2 LC_BASE_ENV)" == "$SRC/config/aml.env" ]] && ok second_config_sources_aml_env || bad second_config_sources_aml_env
+same=1
+for K_ in LC_SEED LC_NULL_POOL_SIZE LC_NULL_BINS LC_CN_MIN_BP LC_CN_MAX_BP LC_CP_SCALE LC_SUPPORT_QUANTILES LC_ALPHA_GRID LC_H5MU_SHA256 \
+          LC_SEARCH_SPACE_SHA256 LC_GTF_SHA256 LC_RULE_W_SUPPORT_QUANTILE LC_RULE_W_MIN_PATIENTS LC_RULE_W_ALPHA LC_RULE_MIN_METACELLS \
+          LC_RULE_B_ALPHA LC_RULE_B_LOO_ALPHA LC_RULE_B_CN_ALPHA LC_PATIENT_SHARE_DEFINITION LC_R2G_SHA256 LC_SPINE_SHA256 RUN_DIR B2_CODE_EXPECTED; do
+    [[ "$(val2 "$K_")" == "$(val "$K_")" && "$(val "$K_")" != UNSET ]] || { same=0; echo "differs from aml.env: $K_"; }
+done
+[[ $same -eq 1 ]] && ok second_config_inherits_object_null_design_and_rules || bad second_config_inherits_object_null_design_and_rules
+[[ "$(val2 D_LINK_CALLS)" == 07_link_calls_go_pinned && "$(val2 LC_GENE_LIST_MODE)" == v47_ids_unversioned ]] \
+    && ok second_config_has_its_own_folder_and_the_id_mode || bad second_config_has_its_own_folder_and_the_id_mode
+GOL="$SRC/config/$(basename "$(val2 LC_GENE_LIST)")"
+[[ -s "$GOL" && "$(sha256sum "$GOL" | cut -d' ' -f1)" == "$(val2 LC_GENE_LIST_SHA256)" && "$(val2 LC_GENE_LIST)" != "$(val LC_GENE_LIST)" ]] \
+    && ok second_list_in_repo_matches_its_pin || bad second_list_in_repo_matches_its_pin
+[[ "$(val2 LC_NULL_POOL_FROM_REL)" == "$(val D_LINK_CALLS)/calibration/null_pool.tsv.gz" \
+   && "$(val2 LC_REFERENCE_CALIBRATION_TABLE_REL)" == "$(val LC_CALIBRATION_TABLE_REL)" \
+   && "$(val2 LC_REFERENCE_CALIBRATION_TABLE_SHA256)" == "$(val LC_CALIBRATION_TABLE_SHA256)" ]] \
+    && ok second_config_pins_the_first_runs_pool_and_table || bad second_config_pins_the_first_runs_pool_and_table
+[[ "$(val2 LC_CALIBRATION_TABLE_REL)" == 07_link_calls_go_pinned/calibration/candidates_calibration.tsv.gz ]] \
+    && ok second_config_calls_read_its_own_calibration || bad second_config_calls_read_its_own_calibration
+
+echo "== second list: fixture =="
+"$PY" "$FX" make_second --root "$RUN" || { echo "second-list fixture failed"; exit 2; }
+mapfile -t SEC_LINES < "$RUN/second.env.lines"
+OUT2="$RD/07_link_calls_second/calibration"; OUTC2="$RD/07_link_calls_second/calls"
+refuse2() {   # refuse2 NAME PATTERN SBATCH CONFIG_LINES...   (on top of the first list's calling config)
+    local name="$1" pat="$2" sb="$3"; shift 3
+    local cfg="$CODE/config/aml.lc.$name.env" rc
+    cp "$CFGC" "$cfg"; printf '%s\n' "$@" >> "$cfg"; commit
+    ( cd "$RD" && B2_ENV="$cfg" bash "$sb" ) > "$RUN/out_$name.txt" 2>&1; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q -- "$pat" "$RUN/out_$name.txt"; then ok "$name"
+    else bad "$name (exit $rc)"; tail -4 "$RUN/out_$name.txt"; fi
+}
+badlist() { "$PY" "$FX" bad_list_lines --root "$RUN" --kind "$1"; }
+
+echo "== second list, calibration: refusals before anything is created =="
+refuse2 second_bad_pool_sha "sha256 MISMATCH" "$SB" "${SEC_LINES[@]}" "LC_NULL_POOL_FROM_SHA256=$ZERO"
+refuse2 second_pool_without_pin "LC_NULL_POOL_FROM_SHA256 is empty" "$SB" "${SEC_LINES[@]}" "LC_NULL_POOL_FROM_SHA256="
+refuse2 second_pool_without_bins "LC_NULL_POOL_BINS_FROM_REL is empty" "$SB" "${SEC_LINES[@]}" "LC_NULL_POOL_BINS_FROM_REL="
+refuse2 second_bad_reference_sha "sha256 MISMATCH" "$SB" "${SEC_LINES[@]}" "LC_REFERENCE_CALIBRATION_TABLE_SHA256=$ZERO"
+[[ ! -e "$RD/07_link_calls_second" ]] && ok second_refusals_created_nothing || bad second_refusals_created_nothing
+
+echo "== second list, calibration: refusals inside the job =="
+mapfile -t BL < <(badlist versioned)
+refuse2 second_list_id_with_version "carries a version" "$SB" "${SEC_LINES[@]}" "${BL[@]}"; mv "$RD/07_link_calls_second" "$RUN/second_versioned"
+mapfile -t BL < <(badlist unknown)
+refuse2 second_list_id_not_in_gtf "have no gene in the GTF" "$SB" "${SEC_LINES[@]}" "${BL[@]}"; mv "$RD/07_link_calls_second" "$RUN/second_unknown"
+mapfile -t BL < <(badlist lncrna)
+refuse2 second_list_id_not_protein_coding "are not protein-coding" "$SB" "${SEC_LINES[@]}" "${BL[@]}"; mv "$RD/07_link_calls_second" "$RUN/second_lnc"
+mapfile -t BL < <(badlist repeated)
+refuse2 second_list_repeated_id "repeated gene_id" "$SB" "${SEC_LINES[@]}" "${BL[@]}"; mv "$RD/07_link_calls_second" "$RUN/second_repeated"
+# the id list read in the first list's mode: the symbol repeats, and the old reader refuses it
+refuse2 second_list_in_the_old_mode "duplicate gene_id or gene_name" "$SB" "${SEC_LINES[@]}" "LC_GENE_LIST_MODE="; mv "$RD/07_link_calls_second" "$RUN/second_oldmode"
+refuse2 second_pool_of_another_size "pinned null pool has" "$SB" "${SEC_LINES[@]}" "LC_NULL_POOL_SIZE=200"; mv "$RD/07_link_calls_second" "$RUN/second_poolsize"
+# a pool that was not made from this object: one recorded accessibility changed
+"$PY" - "$RD/07_link_calls/calibration/null_pool.tsv.gz" "$RD/07_link_calls/pool_tampered.tsv.gz" <<'PYEOF'
+import sys, pandas as pd
+d = pd.read_csv(sys.argv[1], sep="\t"); d.loc[3, "mean_scaled_accessibility"] *= 1.001
+d.to_csv(sys.argv[2], sep="\t", index=False)
+PYEOF
+refuse2 second_pool_not_from_this_object "was not made from this object" "$SB" "${SEC_LINES[@]}" \
+    "LC_NULL_POOL_FROM_REL=07_link_calls/pool_tampered.tsv.gz" "LC_NULL_POOL_FROM_SHA256=$(sha256sum "$RD/07_link_calls/pool_tampered.tsv.gz" | cut -d' ' -f1)"
+mv "$RD/07_link_calls_second" "$RUN/second_pooltampered"
+# a reference table with one changed value of a shared gene: DIVERGED, no marker
+TAMSHA="$(sha256sum "$RD/07_link_calls/reference_tampered.tsv.gz" | cut -d' ' -f1)"
+refuse2 second_reference_not_reproduced "do not reproduce it" "$SB" "${SEC_LINES[@]}" \
+    "LC_REFERENCE_CALIBRATION_TABLE_REL=07_link_calls/reference_tampered.tsv.gz" "LC_REFERENCE_CALIBRATION_TABLE_SHA256=$TAMSHA"
+[[ -s "$OUT2/DIVERGED_candidates_calibration.tsv.gz" && ! -e "$OUT2/candidates_calibration.tsv.gz" && ! -e "$OUT2/CALIBRATION_RESULT.txt" ]] \
+    && [[ "$(grep -c FAIL "$OUT2/shared_genes_vs_reference.tsv")" == 1 ]] && grep -q "^routeB_rho.*FAIL" "$OUT2/shared_genes_vs_reference.tsv" \
+    && ok diverged_reference_leaves_evidence_and_no_result || bad diverged_reference_leaves_evidence_and_no_result
+mv "$RD/07_link_calls_second" "$RUN/second_diverged"
+
+echo "== second list, calibration: the run =="
+CFG2="$CODE/config/aml.lc.second.env"; cp "$CFGC" "$CFG2"; printf '%s\n' "${SEC_LINES[@]}" >> "$CFG2"; commit
+( cd "$RD" && B2_ENV="$CFG2" bash "$SB" ) > "$RUN/out_second.txt" 2>&1; rc=$?
+[[ $rc -eq 0 ]] && ok second_calibration_exit_0 || { bad "second_calibration_exit_0 (exit $rc)"; tail -15 "$RUN/out_second.txt"; }
+"$PY" "$FX" check_second --root "$RUN" > "$RUN/check_second.txt" 2>&1; crc=$?
+cat "$RUN/check_second.txt" | sed 's/^/    /'
+[[ $crc -eq 0 ]] && ok second_output_checks || bad second_output_checks
+cmp -s <(gzip -cd "$RD/07_link_calls/calibration/candidates_calibration.tsv.gz") <(gzip -cd "$RUN/lc_first/calibration/candidates_calibration.tsv.gz") \
+    && ok first_lists_folder_is_untouched || bad first_lists_folder_is_untouched
+
+echo "== second list, calling job =="
+CALSHA2="$(sha256sum "$OUT2/candidates_calibration.tsv.gz" | cut -d' ' -f1)"
+refuse2 second_call_bad_reference_sha "sha256 MISMATCH" "$SBC" "${SEC_LINES[@]}" "LC_CALIBRATION_TABLE_SHA256=$CALSHA2" "LC_REFERENCE_CALLS_TABLE_SHA256=$ZERO"
+[[ ! -e "$OUTC2" ]] && ok second_call_refusal_created_nothing || bad second_call_refusal_created_nothing
+# the first list's expected counts are not this list's: DIVERGED on the counts, shared genes still reproduced
+refuse2 second_call_wrong_expected_counts "does not reproduce the calibration" "$SBC" "${SEC_LINES[@]}" "LC_CALIBRATION_TABLE_SHA256=$CALSHA2" "${ZEROEXP[@]}"
+[[ -s "$OUTC2/DIVERGED_candidates_calls.tsv.gz" ]] && ! grep -q FAIL "$OUTC2/shared_genes_vs_reference.tsv" && ! grep -q FAIL "$OUTC2/calibration_reproduced.tsv" \
+    && ok second_call_diverges_on_counts_only || bad second_call_diverges_on_counts_only
+mapfile -t EXP2 < <("$PY" "$FX" expect_lines --counts "$OUTC2/call_counts.tsv")
+mv "$OUTC2" "$RUN/second_calls_diverged"
+# a reference calls table in which one shared pair's call is flipped
+"$PY" - "$RD/07_link_calls/calls/candidates_calls.tsv.gz" "$RD/07_link_calls/calls_tampered.tsv.gz" "$RUN/second_design.json" <<'PYEOF'
+import json, sys, pandas as pd
+d = pd.read_csv(sys.argv[1], sep="\t"); sh = set(json.load(open(sys.argv[3]))["shared"])
+i = d.index[d.gene.isin(sh) & d.routeB_call][0]; d.loc[i, "routeB_call"] = False
+d.to_csv(sys.argv[2], sep="\t", index=False, float_format="%.5f")
+PYEOF
+refuse2 second_call_reference_not_reproduced "routeB_call: 1 of" "$SBC" "${SEC_LINES[@]}" "LC_CALIBRATION_TABLE_SHA256=$CALSHA2" "${EXP2[@]}" \
+    "LC_REFERENCE_CALLS_TABLE_REL=07_link_calls/calls_tampered.tsv.gz" "LC_REFERENCE_CALLS_TABLE_SHA256=$(sha256sum "$RD/07_link_calls/calls_tampered.tsv.gz" | cut -d' ' -f1)"
+[[ -s "$OUTC2/DIVERGED_candidates_calls.tsv.gz" && ! -e "$OUTC2/CALLS_RESULT.txt" ]] && ok second_call_flipped_reference_leaves_no_result || bad second_call_flipped_reference_leaves_no_result
+mv "$OUTC2" "$RUN/second_calls_flipped"
+CFGC2="$CODE/config/aml.lc.second.calls.env"; cp "$CFG2" "$CFGC2"; printf '%s\n' "LC_CALIBRATION_TABLE_SHA256=$CALSHA2" "${EXP2[@]}" >> "$CFGC2"; commit
+( cd "$RD" && B2_ENV="$CFGC2" bash "$SBC" ) > "$RUN/out_second_calls.txt" 2>&1; rc=$?
+[[ $rc -eq 0 ]] && ok second_calls_exit_0 || { bad "second_calls_exit_0 (exit $rc)"; tail -15 "$RUN/out_second_calls.txt"; }
+"$PY" "$FX" check_second_calls --root "$RUN" > "$RUN/check_second_calls.txt" 2>&1; crc=$?
+cat "$RUN/check_second_calls.txt" | sed 's/^/    /'
+[[ $crc -eq 0 ]] && ok second_calls_output_checks || bad second_calls_output_checks
+( cd "$CODE" && [[ -z "$(git status --porcelain --untracked-files=all --ignored)" ]] ) && ok second_jobs_wrote_nothing_into_the_clone || bad second_jobs_wrote_nothing_into_the_clone
 
 echo "--- test_link_calls: $N_PASS passed, $N_FAIL failed ---"
 [[ $N_FAIL -eq 0 ]]
