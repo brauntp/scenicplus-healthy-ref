@@ -128,7 +128,9 @@ def le(p, alpha):
 
 
 def read_region_to_gene(path, pairs):
-    """(region, gene) -> (importance, rho) for the pairs asked for. Duplicates stop the job."""
+    """(region, gene) -> (importance, rho) for the pairs asked for. Duplicates stop the job.
+    Also returns how many of the pairs are rows of the table, and how many of those rows hold a rho
+    (SCENIC+ writes none for a gene that does not vary)."""
     import pandas as pd
     d = pd.read_csv(path, sep="\t", usecols=["target", "region", "importance", "rho"],
                     dtype={"target": str, "region": str})
@@ -138,7 +140,7 @@ def read_region_to_gene(path, pairs):
     d = d.set_index(["region", "target"])
     idx = pd.MultiIndex.from_tuples(pairs)
     got = d.reindex(idx)
-    return got.importance.to_numpy(), got.rho.to_numpy(), int(got.rho.notna().sum())
+    return got.importance.to_numpy(), got.rho.to_numpy(), int(idx.isin(d.index).sum()), int(got.rho.notna().sum())
 
 
 def read_eregulons(specs, pairs):
@@ -278,10 +280,17 @@ def main():
 
     # ------------------------------------------------------------------ annotation
     pairs = list(zip(cand.Name, cand.Gene))
-    imp, rho, n_r2g = read_region_to_gene(a.region_to_gene, pairs)
+    imp, rho, n_r2g, n_rho = read_region_to_gene(a.region_to_gene, pairs)
     if n_r2g != NC:
         die(f"{a.region_to_gene} holds {n_r2g:,} of the {NC:,} candidate pairs; every candidate is a search-space "
             f"pair of the same run and should be there")
+    if n_rho != NC:
+        # present in the table, no rho: annotation is missing for these pairs; nothing is gated on it
+        norho = cand.loc[np.isnan(rho), ["Gene", "list_symbol", "Name"]].rename(columns={"Gene": "gene", "Name": "peak"})
+        norho["scenicplus_importance"] = imp[np.isnan(rho)]
+        norho.to_csv(out / "pairs_without_scenicplus_rho.tsv", sep="\t", index=False)
+        log(f"{NC - n_rho:,} candidate pairs are in {a.region_to_gene} without a rho ({norho.gene.nunique()} genes); "
+            f"their SCENIC+ annotation is missing (pairs_without_scenicplus_rho.tsv)")
     e_tf, e_name, e_arm, e_rows = read_eregulons(a.eregulon, pairs)
     tss = L.read_tss(a.gtf)
     s_id, s_n, s_pc, s_any = spine_lookup(read_spine(a.spine, a.expect_spine_elements, tss), cand.chrom.to_numpy(), centre)

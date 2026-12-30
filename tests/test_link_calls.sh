@@ -358,5 +358,26 @@ cat "$RUN/check_second_calls.txt" | sed 's/^/    /'
 [[ $crc -eq 0 ]] && ok second_calls_output_checks || bad second_calls_output_checks
 ( cd "$CODE" && [[ -z "$(git status --porcelain --untracked-files=all --ignored)" ]] ) && ok second_jobs_wrote_nothing_into_the_clone || bad second_jobs_wrote_nothing_into_the_clone
 
+echo "== calling job: a pair with no SCENIC+ rho is reported; a pair absent from the table stops =="
+R2G="$RD/05_scenicplus_discovery"
+"$PY" - "$R2G/region_to_gene_adj.tsv" "$R2G/r2g_norho.tsv" "$R2G/r2g_norow.tsv" "$OUTC2/candidates_calls.tsv.gz" <<'PYEOF'
+import sys, pandas as pd
+d = pd.read_csv(sys.argv[1], sep="\t"); T = pd.read_csv(sys.argv[4], sep="\t")
+i = d.index[(d.target == T.gene.iloc[-1]) & (d.region == T.peak.iloc[-1])][0]
+a = d.copy(); a.loc[i, "rho"] = float("nan"); a.to_csv(sys.argv[2], sep="\t", index=False)
+d.drop(index=i).to_csv(sys.argv[3], sep="\t", index=False)
+PYEOF
+[[ ! -e "$OUTC2/pairs_without_scenicplus_rho.tsv" ]] && ok no_missing_rho_file_when_every_pair_has_one || bad no_missing_rho_file_when_every_pair_has_one
+mv "$OUTC2" "$RUN/second_calls_first"
+refuse2 call_pair_absent_from_r2g "of the .* candidate pairs" "$SBC" "${SEC_LINES[@]}" "LC_CALIBRATION_TABLE_SHA256=$CALSHA2" "${EXP2[@]}" \
+    "LC_R2G_REL=05_scenicplus_discovery/r2g_norow.tsv" "LC_R2G_SHA256=$(sha256sum "$R2G/r2g_norow.tsv" | cut -d' ' -f1)"
+mv "$OUTC2" "$RUN/second_calls_norow"
+CFGN="$CODE/config/aml.lc.second.norho.env"; cp "$CFGC2" "$CFGN"
+printf '%s\n' "LC_R2G_REL=05_scenicplus_discovery/r2g_norho.tsv" "LC_R2G_SHA256=$(sha256sum "$R2G/r2g_norho.tsv" | cut -d' ' -f1)" >> "$CFGN"; commit
+( cd "$RD" && B2_ENV="$CFGN" bash "$SBC" ) > "$RUN/out_second_calls_norho.txt" 2>&1; rc=$?
+[[ $rc -eq 0 && "$(grep -c . "$OUTC2/pairs_without_scenicplus_rho.tsv")" == 2 ]] && cmp -s "$OUTC2/call_counts.tsv" "$RUN/second_calls_first/call_counts.tsv" \
+    && [[ "$(gzip -cd "$OUTC2/candidates_calls.tsv.gz" | wc -l)" == "$(gzip -cd "$RUN/second_calls_first/candidates_calls.tsv.gz" | wc -l)" ]] \
+    && ok pair_without_rho_is_listed_and_changes_no_call || { bad "pair_without_rho_is_listed_and_changes_no_call (exit $rc)"; tail -5 "$RUN/out_second_calls_norho.txt"; }
+
 echo "--- test_link_calls: $N_PASS passed, $N_FAIL failed ---"
 [[ $N_FAIL -eq 0 ]]
